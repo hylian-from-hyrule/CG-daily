@@ -1,0 +1,330 @@
+#+TITLE: Variable Rate Shading: separar la rasterización de la resolución de iluminación
+#+DATE: 2026-11-28
+#+LANGUAGE: es
+#+FILETAGS: :moderno:gpu:vrs:vulkan:direct3d12:
+
+* De la geometría al coste de iluminación
+
+Durante la primera época de la aceleración 3D, aumentar la resolución significaba principalmente multiplicar el trabajo de las unidades de textura y de escritura de píxeles. Una tarjeta podía transformar suficientes triángulos para una escena y, sin embargo, quedarse sin capacidad de rellenar la pantalla. Con la llegada de los shaders programables, el trabajo realizado antes de escribir cada color dejó de ser una constante: un material podía ejecutar unas pocas multiplicaciones o un programa con numerosas consultas a texturas y cálculos de iluminación.
+
+Esta distinción es importante para entender por qué, hacia finales de la década de 2010, las interfaces gráficas comenzaron a ofrecer un control explícito sobre la frecuencia de sombreado. Direct3D 12 incorporó VRS en la generación de Windows 19H1; la extensión multiplataforma VK_KHR_fragment_shading_rate apareció en 2020. No se trata de inventar una nueva ecuación de iluminación, sino de decidir cuántas veces es necesario evaluarla.
+
+Consideremos un juego a 3840 por 2160 píxeles y 60 imágenes por segundo. Cada segundo aparecen casi 498 millones de posiciones de píxel. Una iluminación que consulte ocho texturas podría solicitar del orden de cuatro mil millones de muestras por segundo en una escena sin overdraw. Esto no equivale a cuatro mil millones de accesos a memoria externa: las cachés, la compresión y el filtrado cambian considerablemente esa relación. Pero sí nos permite apreciar la escala del problema.
+
+Al observar una escena, encontramos zonas con necesidades diferentes. Una inscripción pequeña, el reflejo de una lámpara en metal pulido o el follaje de un árbol contienen cambios de apariencia muy rápidos. En cambio, una pared desenfocada, una sombra uniforme o el interior de una superficie mate pueden variar lentamente. La rasterización tradicional no distingue necesariamente entre ambas situaciones.
+
+VRS permite aprovechar esta diferencia sin cambiar el tamaño del framebuffer. Su objetivo es reducir la frecuencia de evaluación del material y conservar, en la medida que permite el pipeline, el detalle de cobertura de la geometría.
+
+* Cobertura, muestras y fragmentos
+
+Imaginemos un triángulo proyectado sobre una cuadrícula. El rasterizador determina qué posiciones de muestra están dentro del triángulo. A continuación, el fragment shader calcula un color usando atributos interpolados: coordenadas de textura, normales, posición y otros datos. Finalmente, las operaciones de profundidad, stencil y mezcla determinan qué valores serán almacenados.
+
+Es útil separar tres cantidades: número de píxeles del framebuffer, número de muestras cubiertas y número de invocaciones del shader. No tienen por qué coincidir. MSAA ya demuestra esta separación: podemos almacenar cuatro muestras por píxel y ejecutar el shader una vez para el píxel, compartiendo el resultado entre las muestras cubiertas. Si activamos sombreado por muestra, el coste aumenta porque evaluamos atributos y material a mayor frecuencia.
+
+VRS explora la dirección contraria. Un fragmento grueso de dos por dos puede compartir una evaluación de color entre cuatro posiciones de píxel. En Direct3D 12, la cobertura y las operaciones convencionales de profundidad y stencil siguen teniendo granularidad de muestra. Esto no implica que todos los efectos escritos por un shader conserven automáticamente el detalle fino: una decisión de descarte basada en alpha, por ejemplo, puede degradar los contornos internos de una textura.
+
+Un triángulo que cruza diagonalmente un bloque de dos por dos sólo cubre algunas de sus muestras. El color no debe aparecer en las restantes por el simple hecho de compartir una evaluación. Además, dos primitivas diferentes que atraviesan el mismo bloque no tienen por qué compartir su shader. Esta observación explica por qué dividir el número de píxeles por cuatro proporciona una estimación, no una garantía de ejecución real.
+
+En escenas con microtriángulos, puede ocurrir que casi cada primitiva ocupe una fracción de un bloque. VRS aporta entonces poco ahorro. La técnica resulta particularmente interesante en superficies grandes con shaders caros, una condición que no siempre se cumple en todas las partes de un motor.
+
+* Modelo matemático del trabajo
+
+** Número ideal de invocaciones
+
+Sea N el número de posiciones de píxel de una región completamente cubierta por una primitiva. Si una evaluación se comparte en un bloque de anchura a y altura b, el modelo ideal es
+
+\[
+I=\frac{N}{ab}.
+\]
+
+Si la región es rectangular de anchura W y altura H, incluyendo los bloques incompletos de borde, una aproximación más detallada es
+
+\[
+I=\left\lceil\frac{W}{a}\right\rceil
+  \left\lceil\frac{H}{b}\right\rceil.
+\]
+
+Para una pantalla repartida entre tasas distintas podemos usar fracciones de área \(f_i\), cuya suma es uno:
+
+\[
+r=\frac{I}{N}\approx\sum_i\frac{f_i}{a_i b_i}.
+\]
+
+Por ejemplo, si el 40 por ciento usa 1x1, el 20 por ciento usa 2x1 y el 40 por ciento usa 2x2, obtenemos r = 0.6. A 4K serían aproximadamente 4.98 millones de evaluaciones frente a 8.29 millones. La diferencia es considerable, pero sólo representa el trabajo de sombreado ideal, no el tiempo total de dibujo.
+
+** Ley de Amdahl
+
+Supongamos que un fotograma tarda 16 ms. De ellos, 10 ms corresponden al sombreado susceptible de aceleración y 6 ms a geometría, sincronización, escrituras y otras operaciones. Con r = 0.6, el coste ideal será 6 + 10 por 0.6 = 12 ms. Si generar la máscara cuesta 0.4 ms, el nuevo tiempo será 12.4 ms, aproximadamente 81 FPS en lugar de 62.5.
+
+En general, si p es la fracción del tiempo susceptible de reducción y o el sobrecoste relativo:
+
+\[
+S=\frac{1}{(1-p)+pr+o}.
+\]
+
+Un motor limitado por CPU no obtendrá automáticamente más FPS. Tampoco un pase limitado por ancho de banda de escritura, aunque sí puede reducir el consumo de energía. Hay que medir la parte concreta que se desea mejorar.
+
+#+begin_src cpp
+#include <array>
+#include <cstdio>
+
+struct Region {
+    double fraction;
+    unsigned width, height;
+};
+
+int main() {
+    std::array<Region, 3> regions{{
+        {0.4, 1, 1}, {0.2, 2, 1}, {0.4, 2, 2}
+    }};
+    double ratio = 0;
+    for (auto r : regions)
+        ratio += r.fraction / (r.width * r.height);
+    double ms = 6.0 + 10.0 * ratio + 0.4;
+    std::printf("ratio=%.3f frame=%.2f ms\n", ratio, ms);
+}
+#+end_src
+
+Este programa no mide una GPU: sirve para formular una hipótesis cuantitativa antes de construir el experimento real.
+
+* La frecuencia espacial y la pérdida de detalle
+
+** Una aproximación por bloques
+
+Podemos considerar el color de una superficie como una función continua C(x,y). El sombreado grueso aproxima esta función mediante un valor compartido en una región. Alrededor de un punto de evaluación, una expansión de Taylor de primer orden da
+
+\[
+C(x+h,y+k)\approx C(x,y)+C_xh+C_yk.
+\]
+
+Si evaluamos en el centro de un bloque ideal, los desplazamientos máximos entre centros de píxel son (a-1)/2 y (b-1)/2. Suponiendo que las derivadas se mantienen acotadas, el error de primer orden queda estimado por
+
+\[
+E\lesssim |C_x|(a-1)/2+|C_y|(b-1)/2.
+\]
+
+La posición efectiva de evaluación en hardware depende de las reglas de interpolación y cobertura; la ecuación no constituye una garantía normativa. Sirve para diseñar una heurística: si la variación horizontal es alta pero la vertical baja, conviene reducir la resolución de sombreado en vertical, no en horizontal.
+
+Por ejemplo, una pared que contiene franjas verticales cambia mucho al desplazarnos en x. Un bloque 1x2 conserva mejor las franjas que 2x1. Los dos bloques tienen el mismo coste ideal, pero no producen la misma calidad.
+
+La conexión con la teoría de muestreo es directa. Una señal que utiliza frecuencias próximas al límite de Nyquist de la cuadrícula original no puede representarse fielmente si reducimos su frecuencia de evaluación a la mitad. El resultado compartido se parece a una reconstrucción de orden cero: cada muestra representa una zona. No es un filtro ideal paso bajo. Por eso VRS puede introducir aliasing aunque la cobertura geométrica siga siendo correcta.
+
+** Iluminación y materiales
+
+Un material de roughness elevada suele producir reflejos más anchos y suaves, mientras que una superficie pulida puede presentar un máximo especular muy estrecho. Una máscara basada únicamente en el color del fotograma anterior puede no detectar el reflejo que aparecerá al mover la cámara. Conviene combinar información temporal con propiedades del material y con discontinuidades de profundidad y normales.
+
+El error tampoco debe medirse exclusivamente en luminancia lineal HDR. Un cambio pequeño en una zona oscura puede resultar visible después del tone mapping. Para clasificar regiones podemos emplear luminancia transformada logarítmicamente o el color tras una aproximación al tone mapping, manteniendo el cálculo de iluminación en espacio lineal.
+
+* Direct3D 12: una primera integración
+
+** Consultar capacidades
+
+La primera implementación debería controlar la tasa por llamada de dibujo. Resulta más fácil depurar el estado y medir el ahorro sin introducir dependencias entre pases. La consulta de OPTIONS6 permite determinar si el hardware ofrece VRS y si admite bloques adicionales.
+
+#+begin_src cpp
+D3D12_FEATURE_DATA_D3D12_OPTIONS6 opts{};
+HRESULT hr = device->CheckFeatureSupport(
+    D3D12_FEATURE_D3D12_OPTIONS6, &opts, sizeof(opts));
+bool vrs = SUCCEEDED(hr) &&
+    opts.VariableShadingRateTier !=
+        D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+bool imageVrs = vrs &&
+    opts.VariableShadingRateTier >=
+        D3D12_VARIABLE_SHADING_RATE_TIER_2;
+
+if (vrs) {
+    // cl5: ID3D12GraphicsCommandList5 previamente obtenido.
+    cl5->RSSetShadingRate(D3D12_SHADING_RATE_2X2, nullptr);
+}
+DrawOpaqueEnvironment();
+if (vrs)
+    cl5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, nullptr);
+DrawFineDetails();
+#+end_src
+
+El código presupone que el motor ha obtenido la interfaz adecuada y que los pases tienen configuraciones compatibles. El soporte de tasas depende también del número de muestras y otras características del pipeline. No debemos solicitar 4x4 sólo porque exista la enumeración.
+
+** Imagen de tasas
+
+El segundo nivel de integración añade una textura pequeña que controla la frecuencia por región. Su tamaño de tesela se consulta en ShadingRateImageTileSize. Para 3840 por 2160 y teselas de 16 por 16, la imagen tiene 240 por 135 texels, es decir, 32400 bytes de datos en formato R8_UINT antes de alineaciones internas.
+
+La textura no contiene colores: almacena códigos de tasa. Una tasa de 2x2 tiene código 5, mientras que 1x1 tiene código 0. La codificación combina exponentes de las dimensiones, con el exponente horizontal desplazado dos bits.
+
+Podemos combinar tres contribuciones: tasa fijada por el comando, tasa de la primitiva e imagen. Conservar la contribución anterior en el primer combinador e introducir la imagen en el segundo permite obtener una política controlada por la máscara.
+
+#+begin_src cpp
+D3D12_SHADING_RATE_COMBINER combine[2] = {
+    D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+    D3D12_SHADING_RATE_COMBINER_OVERRIDE
+};
+// La imagen ya está en estado SHADING_RATE_SOURCE.
+cl5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, combine);
+cl5->RSSetShadingRateImage(rateImage);
+DrawAdaptiveOpaque();
+
+// Restaurar explícitamente el estado para la interfaz.
+cl5->RSSetShadingRateImage(nullptr);
+D3D12_SHADING_RATE_COMBINER reset[2] = {
+    D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+    D3D12_SHADING_RATE_COMBINER_PASSTHROUGH
+};
+cl5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, reset);
+#+end_src
+
+Los combinadores son importantes cuando un objeto necesita mantener calidad alta independientemente de su región de pantalla. Una política que siempre elija la tasa más gruesa no puede proteger esos objetos con una simple contribución fina. El motor debe diseñar las operaciones en el orden correcto o separar los dibujos delicados.
+
+* Construcción de una máscara adaptativa
+
+Una implementación inicial puede analizar el color del fotograma anterior. Por cada tesela calculamos la máxima diferencia entre píxeles vecinos en las dos direcciones. Si ambas diferencias son pequeñas, permitimos 2x2. Si sólo una es pequeña, permitimos reducción en esa dirección. Si no, conservamos 1x1.
+
+El siguiente compute shader ilustra una versión simple que asigna un hilo a cada tesela. No es una implementación optimizada: cada hilo recorre una región, con accesos redundantes en sus bordes. Su ventaja es la claridad, pues permite probar primero el algoritmo y posteriormente distribuir la reducción entre los hilos de un grupo.
+
+#+begin_src hlsl
+Texture2D<float4> PreviousColor : register(t0);
+RWTexture2D<uint> Rate : register(u0);
+
+cbuffer Params : register(b0) {
+    uint2 size;
+    uint tileSize;
+    float threshold;
+};
+
+float L(uint2 p) {
+    float3 c = max(PreviousColor.Load(int3(p, 0)).rgb, 0);
+    return log2(1 + dot(c, float3(0.2126,0.7152,0.0722)));
+}
+
+[numthreads(8,8,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint2 o = id.xy * tileSize;
+    if (any(o >= size)) return;
+    uint2 end = min(o + tileSize, size);
+    float gx = 0, gy = 0;
+    for (uint y = o.y; y < end.y; ++y) {
+        for (uint x = o.x; x < end.x; ++x) {
+            uint2 p = uint2(x,y);
+            float a = L(p);
+            gx = max(gx, abs(a-L(uint2(min(x+1,size.x-1),y))));
+            gy = max(gy, abs(a-L(uint2(x,min(y+1,size.y-1)))));
+        }
+    }
+    uint ex = gx < threshold ? 1 : 0;
+    uint ey = gy < threshold ? 1 : 0;
+    Rate[id.xy] = (ex << 2) | ey;
+}
+#+end_src
+
+Una vez que se ha calculado la máscara, se necesita una transición desde UNORDERED_ACCESS a SHADING_RATE_SOURCE antes del dibujo. Al comenzar la siguiente escritura, hay que desvincular la imagen y devolverla al estado de escritura. Si las operaciones se ejecutan en colas distintas, la sincronización de recursos por sí sola no sustituye a las señales y esperas entre colas.
+
+La clasificación temporal tiene un fallo importante: cuando el fotograma anterior ya fue sombreado con una tasa gruesa, el propio análisis puede concluir erróneamente que la superficie no contiene detalle. El algoritmo real debe evitar ese bucle de realimentación. Una solución es utilizar información de profundidad y normales a resolución completa, alternar regiones de evaluación fina y establecer una recuperación rápida cuando se detecta movimiento o cambio de visibilidad.
+
+También conviene dilatar las regiones finas alrededor de discontinuidades. Una máscara que cambia justo en el límite de un objeto en movimiento puede quedar desalineada durante un fotograma. La dilatación sacrifica algo de rendimiento y proporciona un margen para estos errores. La histéresis permite mantener tasas estables: se puede exigir que una región permanezca tranquila varios fotogramas antes de degradar su calidad y volver a 1x1 inmediatamente si aparece detalle.
+
+* Vulkan: trasladar el concepto a otra API
+
+VK_KHR_fragment_shading_rate distingue tres características independientes: pipelineFragmentShadingRate, primitiveFragmentShadingRate y attachmentFragmentShadingRate. Hay que enumerar la extensión, consultar las características y activar las necesarias al crear el dispositivo. La lista de combinaciones de tamaño de fragmento y número de muestras se obtiene mediante vkGetPhysicalDeviceFragmentShadingRatesKHR.
+
+#+begin_src cpp
+VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR
+};
+VkPhysicalDeviceFeatures2 features{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+};
+features.pNext = &fsr;
+vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+// Activar sólo las características comprobadas al crear el device.
+#+end_src
+
+Para una tasa por dibujo, el pipeline puede declarar estado dinámico VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR. Después se fija la tasa dentro del command buffer. El ejemplo supone una combinación 2x2 admitida, la extensión activada y sus funciones cargadas mediante el mecanismo de dispatch de la aplicación.
+
+#+begin_src cpp
+VkExtent2D fragmentSize{2, 2};
+VkFragmentShadingRateCombinerOpKHR ops[2] = {
+    VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+    VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+};
+vkCmdSetFragmentShadingRateKHR(cmd, &fragmentSize, ops);
+vkCmdDrawIndexed(cmd, indexCount, 1, 0, 0, 0);
+#+end_src
+
+La máscara en Vulkan utiliza una imagen con el uso FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR y un formato que soporte esta función. Si se genera con un shader también debe soportar el uso de almacenamiento. Hay que consultar las propiedades de tamaño de tesela de la extensión, no trasladar directamente los valores de Direct3D.
+
+Con render passes tradicionales, VkFragmentShadingRateAttachmentInfoKHR conecta la imagen al subpass. Con dynamic rendering se utiliza VkRenderingFragmentShadingRateAttachmentInfoKHR en la cadena de estructuras correspondiente y se configura el pipeline de forma compatible.
+
+Un error frecuente es sincronizar la textura como si fuese una imagen normal consultada desde un fragment shader. La lectura de la máscara pertenece a una etapa específica de fragment shading rate attachment. En synchronization2, una barrera después de compute puede describir la dependencia de la siguiente manera, suponiendo que la imagen comenzó en GENERAL y no cambia de familia de colas:
+
+#+begin_src cpp
+VkImageMemoryBarrier2 b{
+    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2
+};
+b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+b.dstStageMask =
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+b.dstAccessMask =
+    VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
+b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+b.newLayout =
+    VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
+b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+b.image = rateImage;
+b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+dep.imageMemoryBarrierCount = 1;
+dep.pImageMemoryBarriers = &b;
+vkCmdPipelineBarrier2(cmd, &dep);
+#+end_src
+
+La dependencia inversa resulta necesaria antes de volver a escribir la máscara. Un render graph puede deducir ambas transiciones a partir de los usos declarados, evitando que el programador tenga que repetir esta lógica en todos los pases.
+
+* Derivadas, mipmaps y coherencia de ejecución
+
+Los shaders suelen calcular implícitamente el nivel mip de una textura a partir de diferencias de coordenadas entre invocaciones vecinas. Si las invocaciones están separadas por dos píxeles en lugar de uno, el gradiente de una superficie plana puede duplicarse en esa dirección.
+
+Sea rho una estimación del tamaño de la huella de textura. El nivel mip continuo es aproximadamente
+
+\[
+\lambda=\log_2\rho.
+\]
+
+Si ambos gradientes se duplican, lambda aumenta una unidad. La textura utilizada puede ser más borrosa, algo que ayuda a evitar aliasing del sombreado grueso pero que puede reducir demasiado el detalle en ciertos materiales.
+
+Forzar siempre un mip más fino no es una solución universal. Un patrón de alta frecuencia recuperado desde una textura fina sigue evaluándose a baja frecuencia espacial y puede parpadear. Una corrección mediante SampleGrad o un bias explícito debe decidirse por material y comprobarse con movimiento de cámara.
+
+Las GPUs suelen organizar invocaciones en grupos para evaluar derivadas y ejecutar instrucciones conjuntamente. Las invocaciones auxiliares y los límites de primitivas añaden trabajo que no aparece en el cálculo ideal de bloques. Por otra parte, menos invocaciones no implica una reducción proporcional de las transacciones de memoria. Una caché que antes reutilizaba datos vecinos puede cambiar su comportamiento. El rendimiento real requiere contadores y timestamps.
+
+* Integración en un motor moderno
+
+En forward rendering, aplicar VRS al pase opaco puede reducir directamente evaluaciones de luces, BRDF y texturas. En deferred rendering debemos distinguir dos costes: construir el G-buffer y ejecutar el pase de iluminación. Reducir el primero no reduce automáticamente el segundo si éste es un compute shader que sigue lanzando un hilo por píxel.
+
+Una alternativa es conservar normales y profundidad finas en el G-buffer y aplicar una clasificación independiente a la iluminación. Otra consiste en ejecutar un pase de iluminación rasterizado con VRS. En un compute shader, el programador tendría que construir su propio esquema de iluminación por bloques y reconstrucción; no basta con activar un estado de rasterización.
+
+Los efectos temporales complican además la decisión. Un filtro temporal necesita vectores de movimiento fiables y debe rechazar historia tras una desoclusión. Compartir atributos de movimiento puede perjudicar la reproyección incluso cuando el color parece suave. Por ello resulta razonable dejar fuera de VRS los pases de movimiento y los datos que alimentan la reconstrucción temporal, hasta disponer de pruebas específicas.
+
+En realidad virtual se puede usar la excentricidad respecto a la mirada. Para una proyección sencilla, la distancia angular se estima convirtiendo posición de pantalla a un rayo de cámara y calculando el ángulo con el vector de mirada. Una región central permanece a 1x1 y la periferia utiliza tasas más gruesas. La función debe contemplar la óptica, la latencia del seguimiento ocular y un margen de seguridad ante movimientos rápidos. Una distancia euclídea en píxeles no representa necesariamente una distancia angular constante.
+
+* Laboratorio de rendimiento
+
+Construye una escena con un suelo texturizado, paredes mate, una esfera metálica, vegetación con alpha test y varias luces. Mantén fijas las dimensiones del framebuffer, los shaders, la cámara y el número de muestras. Compara primero 1x1 y 2x2 sin máscara. Después añade una máscara estática y por último una adaptativa. Registra el tiempo individual de generación de máscara, del pase opaco y del fotograma completo.
+
+Utiliza queries de timestamp de la API y convierte sus resultados a tiempo con la frecuencia o periodo correspondiente. Evita leer los resultados inmediatamente si ello obliga a esperar a la GPU. Almacena varios fotogramas y recupera las consultas con retardo. Desactiva temporalmente la resolución dinámica para que no compense los cambios que quieres medir.
+
+Para la calidad, captura una referencia 1x1 y calcula diferencias por píxel tras el tone mapping. El error cuadrático medio puede complementarse con inspección visual de bordes y reflejos. Una captura estática no basta: mueve la cámara lentamente, realiza desplazamientos rápidos y observa si las regiones cambian de tasa de forma visible. Repite con y sin TAA.
+
+El resultado útil no es una cifra máxima de aceleración sino una curva entre coste y error visual. Algunos materiales nunca deberían degradarse y otros pueden hacerlo casi siempre. Ajustar esa política por pase y contenido es una parte esencial de la implementación.
+
+* Comparación y conclusiones
+
+La resolución dinámica reduce el tamaño de las imágenes renderizadas y después reconstruye la imagen final. VRS conserva el tamaño de las imágenes y reduce selectivamente la frecuencia de evaluación de shaders rasterizados. El temporal upscaling aprovecha muestras de fotogramas previos y puede convivir con VRS, pero combinar ambos sin examinar su impacto sobre la historia puede acumular pérdidas de detalle.
+
+MSAA, por su parte, aumenta la precisión de cobertura y puede compartir evaluaciones dentro de un píxel; VRS extiende esa separación a grupos de píxeles. No es un sustituto general del antialiasing. Tampoco elimina triángulos, por lo que la simplificación geométrica estudiada en el capítulo anterior sigue siendo útil.
+
+La lección principal es que la resolución de una imagen no basta para describir la cantidad de trabajo realizado por un renderizador. Cobertura, atributos, iluminación y reconstrucción tienen requisitos distintos. Las APIs modernas permiten controlar algunas de esas frecuencias por separado. Aprovecharlas requiere entender dónde aparece el detalle visual, establecer una política conservadora y medir tanto el coste como la estabilidad temporal.
+
+* Referencias primarias
+
+- Microsoft, [[https://microsoft.github.io/DirectX-Specs/d3d/VariableRateShading.html][Direct3D 12 Variable Rate Shading Specification]]. Especificación de la API y sus restricciones.
+- Khronos, [[https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_fragment_shading_rate.html][VK_KHR_fragment_shading_rate]]. Extensión ratificada, historial y estructuras.
+- Los ejemplos de código son propios, ilustrativos y no se han ejecutado en una GPU. Las cifras de rendimiento son modelos analíticos, no benchmarks medidos.
