@@ -1,0 +1,380 @@
+#+TITLE: PlayStation y las texturas afines: por qué se deformaban las superficies en la primera PSX
+#+DATE: 2026-11-29
+#+LANGUAGE: es
+#+FILETAGS: :historia:retro:psx:rasterizacion:texturas:cpp:
+
+* Una estética nacida de una decisión de ingeniería
+
+En diciembre de 1994 aparecía en Japón una consola cuya arquitectura estaba orientada a llevar los polígonos texturizados a un mercado doméstico. La primera PlayStation no necesitaba reproducir todas las posibilidades de una estación de trabajo gráfica: necesitaba producir imágenes convincentes con un presupuesto de silicio y memoria adecuado para una consola.
+
+Una de sus características más reconocibles es la deformación de las texturas cuando la cámara se acerca a una superficie inclinada. Los ladrillos de una pared parecen estirarse, el pavimento se desplaza sobre sus propios polígonos y las líneas rectas de una imagen pueden doblarse al atravesar la diagonal de un cuadrilátero.
+
+Resulta tentador reunir todos estos defectos bajo el nombre de bamboleo de PlayStation. Sin embargo, intervienen tres mecanismos distintos. El primero es la cuantización de las posiciones proyectadas de los vértices. El segundo es la interpolación afín de atributos en pantalla. El tercero es la ausencia de un Z-buffer convencional en su GPU, que obliga a ordenar primitivas para resolver visibilidad. El filtrado de vecino más cercano añade otro tipo de discontinuidad. Cada mecanismo tiene una explicación y una solución diferente.
+
+En este capítulo estudiaremos especialmente el segundo. La lección no se limita a la nostalgia: comprender qué atributos son lineales antes y después de la proyección permite escribir un rasterizador correcto, entender las opciones de interpolación de un shader moderno y reproducir deliberadamente el aspecto de una máquina antigua.
+
+El capítulo sobre Quake de esta colección aborda la solución de perspectiva en un rasterizador software. Aquí adoptaremos otro punto de vista: cómo organizar un pipeline cuando el dispositivo de dibujo no recibe la profundidad necesaria para corregir automáticamente las texturas.
+
+* Dos procesadores con responsabilidades distintas
+
+La CPU de PlayStation dispone de un coprocesador geométrico, el GTE, que acelera operaciones matriciales, transformaciones, iluminación y proyección. La GPU recibe comandos de dibujo que describen primitivas ya proyectadas. No recibe necesariamente una malla tridimensional completa como una GPU moderna.
+
+Para una cara texturizada, el programa calcula posiciones de pantalla mediante el GTE, obtiene información de profundidad para ordenar la cara y prepara un paquete con posiciones bidimensionales, coordenadas de textura, color, página de textura y, cuando procede, selección de paleta.
+
+Una vez recibido este paquete, la GPU puede dibujar la superficie sin conocer la profundidad individual original de los vértices. Esta separación simplifica el contrato entre el productor de geometría y el consumidor de comandos, pero tiene una consecuencia lógica: si el consumidor sólo conoce posiciones de pantalla y coordenadas UV, no puede reconstruir unívocamente la perspectiva original.
+
+Dos triángulos tridimensionales pueden proyectarse exactamente sobre el mismo triángulo bidimensional y tener las mismas UV en sus esquinas, pero profundidades diferentes. El interior de sus texturas debería ser distinto. Una GPU que recibe el mismo paquete para ambos casos producirá el mismo resultado. No hay un algoritmo secreto capaz de recuperar información que no está presente en la entrada.
+
+El manual Run-Time Library Overview del SDK Psy-Q describe esta situación en su sección sobre división de primitivas. No era un defecto desconocido para los desarrolladores. Se trataba de una restricción que el software tenía que considerar al diseñar escenas y decidir cuánto subdividir.
+
+* La división de perspectiva
+
+** Un segmento tridimensional
+
+Empecemos con una cámara ideal situada en el origen y orientada hacia el eje Z positivo. Una posición tridimensional se proyecta mediante
+
+\[
+x=fX/Z,\qquad y=fY/Z.
+\]
+
+Aquí f es una distancia focal expresada en unidades de pantalla. Supongamos un segmento cuyos extremos tienen coordenadas X0 y X1, profundidades Z0 y Z1 y coordenadas de textura u0 y u1.
+
+El parámetro t recorre el segmento en el espacio tridimensional:
+
+\[
+X(t)=(1-t)X_0+tX_1,\qquad
+Z(t)=(1-t)Z_0+tZ_1.
+\]
+
+El atributo de textura también cambia linealmente en ese espacio:
+
+\[
+u(t)=(1-t)u_0+tu_1.
+\]
+
+Sin embargo, la posición proyectada contiene una división entre dos funciones lineales. Por ello, t no coincide en general con la fracción de distancia recorrida sobre el segmento de pantalla.
+
+Para demostrarlo, denominemos s a la fracción de pantalla medida entre ambos extremos proyectados. Sustituyendo las expresiones anteriores y simplificando se obtiene
+
+\[
+s=\frac{tZ_1}{(1-t)Z_0+tZ_1}.
+\]
+
+Despejamos t:
+
+\[
+t=\frac{s/Z_1}{(1-s)/Z_0+s/Z_1}.
+\]
+
+Finalmente, sustituyendo en la expresión de u:
+
+\[
+u(s)=
+\frac{(1-s)u_0/Z_0+su_1/Z_1}
+     {(1-s)/Z_0+s/Z_1}.
+\]
+
+Esta es una interpolación racional. Tanto el numerador como el denominador cambian linealmente en pantalla, pero su cociente no lo hace.
+
+** Qué sucede con números reales
+
+Consideremos u0 = 0, u1 = 1, Z0 = 1 y Z1 = 4. En el punto medio de pantalla, s = 0.5. La interpolación afín devuelve 0.5. La corrección de perspectiva devuelve 0.125 dividido entre 0.625, es decir, 0.2.
+
+En una textura de 256 texels, la diferencia equivale a unos 77 texels si expresamos el intervalo UV completo como 256 unidades. Es un error muy visible, aunque ambos métodos coincidan perfectamente en las esquinas.
+
+La interpretación geométrica es sencilla: la mitad cercana del segmento ocupa más pantalla que la mitad lejana. Si colocamos marcas equidistantes en el suelo, las marcas lejanas se acumularán cerca del horizonte. La interpolación afín ignora esa concentración y distribuye las marcas a distancias uniformes entre extremos.
+
+Si Z0 y Z1 son iguales, el denominador es constante y ambos métodos coinciden. Esto explica por qué una pared frontal puede parecer perfectamente correcta mientras un suelo que se aleja de la cámara presenta deformaciones enormes.
+
+* De segmentos a triángulos
+
+Un rasterizador de triángulos puede utilizar coordenadas baricéntricas. Estas son tres pesos, lambda0, lambda1 y lambda2, cuya suma es uno. Cada punto interior del triángulo de pantalla puede expresarse como combinación de sus tres vértices.
+
+La interpolación afín de un atributo a queda definida por
+
+\[
+a_{\rm affine}=\sum_i\lambda_i a_i.
+\]
+
+La interpolación con perspectiva utiliza los valores homogéneos w de los vértices:
+
+\[
+a_{\rm persp}=
+\frac{\sum_i\lambda_i a_i/w_i}
+     {\sum_i\lambda_i/w_i}.
+\]
+
+En nuestra cámara simplificada, w equivale a Z. En una API moderna debemos utilizar el w de clip space, no confundirlo arbitrariamente con el valor almacenado en el depth buffer.
+
+Los pesos corregidos son
+
+\[
+\beta_i=\frac{\lambda_i/w_i}
+                  {\sum_j\lambda_j/w_j}.
+\]
+
+Estos pesos también suman uno. Representan las coordenadas baricéntricas del punto sobre la superficie antes de la división de perspectiva.
+
+Esta distinción es importante para otros atributos. La posición del mundo, el color por vértice, un parámetro de material o una normal pueden necesitar interpolación corregida si se definen en la superficie. La normal debe además normalizarse después de interpolarla. En cambio, una distancia definida intencionadamente en pantalla puede requerir interpolación afín.
+
+* Construir un rasterizador experimental
+
+** Funciones de borde
+
+Para entender el problema sin depender de un emulador, podemos escribir un rasterizador que alterne entre ambos tipos de interpolación.
+
+La función de borde mide el área orientada del paralelogramo formado por dos vectores. Dividir las áreas parciales entre el área total del triángulo proporciona los pesos baricéntricos. Basta evaluar los centros de los píxeles de la caja que contiene la primitiva.
+
+El siguiente núcleo utiliza C++ y supone que los vértices ya han sido recortados y proyectados. El framebuffer contiene colores RGB empaquetados. La textura es un tablero procedural, de modo que no hay que cargar ninguna imagen externa.
+
+#+begin_src cpp
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+struct Vertex {
+    double x, y, w, u, v;
+};
+
+double edge(const Vertex& a, const Vertex& b,
+            double x, double y) {
+    return (b.x-a.x)*(y-a.y)
+         - (b.y-a.y)*(x-a.x);
+}
+
+uint32_t checker(double u, double v) {
+    int x = int(std::floor(u * 8));
+    int y = int(std::floor(v * 8));
+    return (x+y)%2 ? 0xFFE0D0B0 : 0xFF303030;
+}
+
+void triangle(std::vector<uint32_t>& fb,
+              int width, int height,
+              std::array<Vertex,3> p,
+              bool perspective) {
+    double area = edge(p[0],p[1],p[2].x,p[2].y);
+    if (std::abs(area) < 1e-10) return;
+
+    int xmin = std::max(0,int(std::floor(
+        std::min({p[0].x,p[1].x,p[2].x}))));
+    int xmax = std::min(width-1,int(std::ceil(
+        std::max({p[0].x,p[1].x,p[2].x}))));
+    int ymin = std::max(0,int(std::floor(
+        std::min({p[0].y,p[1].y,p[2].y}))));
+    int ymax = std::min(height-1,int(std::ceil(
+        std::max({p[0].y,p[1].y,p[2].y}))));
+
+    for (int y=ymin; y<=ymax; ++y) {
+        for (int x=xmin; x<=xmax; ++x) {
+            double px=x+0.5, py=y+0.5;
+            double b[3] = {
+                edge(p[1],p[2],px,py)/area,
+                edge(p[2],p[0],px,py)/area,
+                edge(p[0],p[1],px,py)/area
+            };
+            if (b[0]<0 || b[1]<0 || b[2]<0)
+                continue;
+            double u=0,v=0,q=0;
+            for (int i=0;i<3;++i) {
+                double k=b[i];
+                if (perspective) k/=p[i].w;
+                u+=k*p[i].u;
+                v+=k*p[i].v;
+                q+=k;
+            }
+            fb[y*width+x]=checker(u/q,v/q);
+        }
+    }
+}
+#+end_src
+
+Este código es deliberadamente didáctico. No implementa la regla top-left, por lo que dos caras pueden escribir ambas sobre un borde compartido. Tampoco ofrece clipping homogéneo ni profundidad por píxel. Estas limitaciones no afectan al experimento con un triángulo aislado y w positivo, pero deben corregirse en un motor general.
+
+Para visualizar el efecto, dibuja un cuadrilátero compuesto por dos triángulos. Asigna w = 1 a los dos vértices inferiores y w = 4 a los superiores. Las UV deben recorrer el rectángulo de cero a uno. Utiliza un trapecio en pantalla cuya arista superior sea más corta. Alterna la variable perspective y observa la diagonal que separa ambas caras.
+
+Con la versión afín cada triángulo tiene su propio gradiente constante. Los valores UV coinciden en la diagonal, pero sus derivadas pueden no coincidir. Por consiguiente, una línea de la textura que atraviesa esa diagonal cambia de dirección. La discontinuidad no es necesariamente una grieta: es un cambio en la pendiente del mapeo.
+
+** El bucle interior y el coste histórico
+
+La función de borde es lineal en x e y. Si avanzamos un píxel horizontalmente, podemos actualizar su valor mediante una suma. Lo mismo sucede con las coordenadas UV afines. En una implementación incremental, se calculan los gradientes al preparar el triángulo y luego se avanza a través de los píxeles.
+
+En una representación de punto fijo podemos almacenar u con 16 bits fraccionarios. Para un incremento horizontal de 0.25 texels, sumaríamos 16384 a su acumulador. La parte entera sirve para seleccionar el texel.
+
+La perspectiva correcta también permite actualizar tres planos lineales incrementalmente: u/w, v/w y 1/w. Sin embargo, para determinar las UV finales se requiere un recíproco y dos multiplicaciones, o una operación equivalente en hardware.
+
+No conviene concluir que el coste exacto de una división en una CPU corresponde al coste de una división en una GPU de función fija. Un circuito dedicado puede implementar aproximaciones y canalizar operaciones. La diferencia arquitectónica reside en que el camino afín admite un interpolador más sencillo y, además, un formato de comandos que no transporta w. No disponemos aquí de datos de área de silicio para cuantificar el ahorro interno de la GPU de Sony.
+
+* La solución del software: dividir antes de proyectar
+
+** Qué significa subdividir correctamente
+
+Si el dispositivo sólo dibuja triángulos afines, podemos aproximar una superficie proyectiva mediante muchos triángulos pequeños. Para ello creamos vértices en el espacio tridimensional, interpolamos sus UV en ese espacio y proyectamos las nuevas posiciones por separado.
+
+Es crucial no dividir simplemente el triángulo de pantalla y asignar a los nuevos vértices las UV afines. En ese caso estaríamos reproduciendo exactamente el mismo plano afín con más primitivas. El error no desaparece.
+
+Por ejemplo, el punto medio tridimensional del segmento anterior tiene t = 0.5 y u = 0.5. Su posición de pantalla corresponde a s = 0.8. Al introducirlo como vértice adicional, obligamos al interpolador a pasar por el punto correcto. El error que antes se acumulaba durante toda la arista queda repartido entre dos intervalos.
+
+Una subdivisión uniforme de cada triángulo en cuatro caras genera 4 elevado a n triángulos después de n niveles. Dos niveles producen 16 caras; tres niveles, 64. Esta progresión puede convertir rápidamente una escena manejable en una carga excesiva de transformación y comandos.
+
+** Medir el error antes de decidir
+
+Para un punto medio de pantalla, la diferencia entre el valor afín y el correcto en una arista se puede expresar como
+
+\[
+e_{1/2}=
+\frac{|u_1-u_0||Z_1-Z_0|}{2(Z_0+Z_1)}.
+\]
+
+Esta fórmula se obtiene al restar la media de los atributos al cociente de las medias ponderadas por profundidad. Multiplicar por la dimensión de textura convierte el resultado en texels.
+
+La diferencia en el punto medio no es necesariamente el máximo. Para el caso unidimensional, podemos encontrar el máximo analizando
+
+\[
+t(s)=\frac{sZ_0}{Z_1+s(Z_0-Z_1)}.
+\]
+
+La derivada de t es
+
+\[
+t'(s)=\frac{Z_0Z_1}{[Z_1+s(Z_0-Z_1)]^2}.
+\]
+
+La diferencia t(s)-s alcanza un extremo interior cuando t'(s)=1. Si ambas profundidades son positivas y diferentes, esto implica que el denominador sea igual a la media geométrica de las profundidades. El máximo absoluto de la diferencia resulta
+
+\[
+e_{\max}=|u_1-u_0|
+\frac{|\sqrt{Z_1}-\sqrt{Z_0}|}
+     {\sqrt{Z_1}+\sqrt{Z_0}}.
+\]
+
+Para profundidades 1 y 4 y una UV que va de cero a uno, obtenemos un error máximo de un tercio del intervalo. Es mayor que el error de 0.3 observado en el punto medio.
+
+Podemos emplear esta expresión en una herramienta de desarrollo para detectar caras problemáticas. Para una arista con dos coordenadas UV, multiplicamos la diferencia de cada coordenada por la dimensión correspondiente de la textura y calculamos su longitud. La fórmula ofrece el máximo de desplazamiento de textura a lo largo de esa arista, pero no garantiza por sí sola el máximo en todo el interior del triángulo.
+
+#+begin_src cpp
+#include <cmath>
+
+struct Point {
+    double x,y,z,u,v;
+};
+
+double edgeError(Point a, Point b,
+                 double tw, double th) {
+    // Precondición: ambos puntos delante del near plane.
+    double za=std::sqrt(a.z), zb=std::sqrt(b.z);
+    double factor=std::abs(za-zb)/(za+zb);
+    return factor*std::hypot(
+        (a.u-b.u)*tw,(a.v-b.v)*th);
+}
+
+Point midpoint(Point a, Point b) {
+    return {(a.x+b.x)*0.5,(a.y+b.y)*0.5,
+            (a.z+b.z)*0.5,(a.u+b.u)*0.5,
+            (a.v+b.v)*0.5};
+}
+#+end_src
+
+En una consola antigua este cálculo puede resultar demasiado costoso para cada arista y cada fotograma. No es una descripción del algoritmo interno del SDK: es una heurística que podemos implementar hoy y adaptar. Una estimación más barata puede utilizar el cociente entre profundidades extremas y el tamaño proyectado, evitando raíces cuadradas.
+
+La decisión también debe considerar la superficie visible. Un triángulo de un solo píxel no necesita subdividirse aunque su error formal en UV sea grande. Un presupuesto máximo de caras y un límite de profundidad de recursión previenen un crecimiento descontrolado.
+
+** Aristas compartidas y estabilidad temporal
+
+Supongamos que subdividimos una cara, pero no su vecina. En la arista compartida aparecerá una unión en T. Si ambas caras pertenecen al mismo plano, sus bordes proyectados son geométricamente colineales. No obstante, la cuantización independiente de las posiciones puede hacer que el nuevo punto caiga ligeramente fuera de esa línea.
+
+Incluso sin grietas geométricas, las UV a lo largo de la arista pueden diferir: la cara subdividida pasa por el nuevo punto correcto, mientras la vecina continúa usando la aproximación original. Una estrategia robusta comparte decisiones de subdivisión y vértices de borde entre caras adyacentes.
+
+La subdivisión adaptativa también puede producir cambios bruscos al atravesar un umbral de distancia. Para reducirlos conviene utilizar histéresis, niveles de detalle persistentes o una subdivisión estática preparada durante la creación del mapa. El diseño de escenarios puede incorporar geometría más densa cerca de la ruta habitual de la cámara y caras grandes donde la distorsión resulte menos perceptible.
+
+* Integración con el pipeline de PlayStation
+
+En un programa que utilice las bibliotecas tradicionales de PlayStation, el flujo conceptual consiste en transformar y proyectar vértices mediante las funciones geométricas, comprobar visibilidad y orientación, escoger una profundidad de ordenación y construir primitivas texturizadas.
+
+Los paquetes de tipo POLY_FT3 o POLY_GT3 representan triángulos texturizados con color plano o interpolado respectivamente. Las funciones de construcción de primitivas permiten fijar posiciones, UV y atributos de textura. Una ordering table organiza los paquetes de acuerdo con su profundidad aproximada y la GPU los consume en orden de dibujo.
+
+La subdivisión debe ocurrir antes de construir estos paquetes. Los vértices intermedios requieren posiciones tridimensionales y atributos coherentes; después se proyectan con la misma transformación que el resto de la malla. Cada cara hija obtiene su propia estimación de profundidad de ordenación.
+
+Esto tiene una ventaja secundaria: subdividir una cara grande puede reducir algunos errores de ordenación de primitivas. No sustituye a un Z-buffer y no resuelve necesariamente ciclos de oclusión o intersecciones, pero permite que distintas partes de una superficie se ordenen de manera más localizada.
+
+El coste también es sistémico. Más caras implican más operaciones del GTE, más paquetes en memoria, más trabajo de la CPU para mantener la ordering table y más preparación de primitivas dentro de la GPU. Si el escenario ya está limitado por geometría, subdividir agresivamente puede empeorar la frecuencia de imagen. El equilibrio entre calidad y velocidad forma parte del diseño del motor, no sólo del rasterizador.
+
+* Reproducir la técnica en OpenGL moderno
+
+En GLSL, la interpolación predeterminada de atributos flotantes entre etapas gráficas es smooth, que aplica corrección de perspectiva. El calificador noperspective permite solicitar explícitamente interpolación lineal en pantalla.
+
+#+begin_src glsl
+#version 330 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec2 uv;
+uniform mat4 mvp;
+noperspective out vec2 texcoord;
+
+void main() {
+    gl_Position=mvp*vec4(position,1.0);
+    texcoord=uv;
+}
+#+end_src
+
+El fragment shader debe declarar una interfaz compatible:
+
+#+begin_src glsl
+#version 330 core
+noperspective in vec2 texcoord;
+uniform sampler2D tex;
+out vec4 color;
+
+void main() {
+    color=texture(tex,texcoord);
+}
+#+end_src
+
+Configura el filtro de magnificación y minificación como GL_NEAREST y utiliza una textura sin mipmaps para aislar el comportamiento clásico. Cambiar sólo el filtro no cambia la interpolación: son dos operaciones separadas. Para comparar, recompila ambos shaders sustituyendo noperspective por smooth.
+
+En Vulkan con GLSL y SPIR-V, el mismo concepto corresponde a la decoración NoPerspective. HLSL también ofrece el modificador noperspective. Es preferible usar estos mecanismos explícitos cuando están disponibles en lugar de manipular las posiciones de clip y arriesgarse a alterar la profundidad o el recorte.
+
+** Cuantizar la posición sin confundir los fenómenos
+
+Para recrear el aspecto de una consola con posiciones proyectadas discretas podemos cuantizar la posición en una cuadrícula virtual. Por ejemplo, para un viewport de anchura W y altura H, convertimos NDC a píxeles, redondeamos y volvemos a NDC.
+
+#+begin_src glsl
+vec4 clip=mvp*vec4(position,1.0);
+vec2 ndc=clip.xy/clip.w;
+vec2 pixel=(ndc*0.5+0.5)*virtualSize;
+pixel=floor(pixel+0.5);
+clip.xy=((pixel/virtualSize)*2.0-1.0)*clip.w;
+gl_Position=clip;
+#+end_src
+
+El ejemplo presupone w positivo y una primitiva adecuadamente recortada. No reproduce de manera exacta los formatos numéricos ni las reglas de precisión del GTE. Para una emulación fiel se necesitaría modelar las operaciones y sus saturaciones. Aquí sólo reproducimos el efecto visual de una cuadrícula.
+
+Mantener activables por separado la cuantización y la interpolación afín es una buena práctica de depuración. Una textura puede deformarse aunque los vértices permanezcan perfectamente estables; una silueta puede moverse a saltos aunque las UV se calculen correctamente.
+
+* Experimento: una pista de carreras
+
+Construye una pista sencilla con dos bordes paralelos y marcas transversales equidistantes. La cámara se sitúa ligeramente por encima del asfalto. Comienza con un único cuadrilátero largo y dibújalo usando los dos modos del rasterizador anterior.
+
+En perspectiva correcta las marcas se comprimen progresivamente hacia el horizonte. En modo afín tienden a distribuirse de forma demasiado uniforme dentro de cada triángulo. Ahora divide la pista longitudinalmente en 2, 4, 8 y 16 secciones de igual longitud en el mundo. Proyecta todos los nuevos vértices.
+
+Registra para cada configuración el número de caras y la desviación máxima de las aristas medida en texels. Guarda también capturas con la cámara desplazándose lateralmente. El resultado permite observar cómo aumenta la calidad sin cambiar la capacidad de interpolación del rasterizador.
+
+Una segunda prueba consiste en girar la cámara de manera que la pista quede casi perpendicular al eje de visión. Su variación de profundidad disminuye y también lo hace el error afín. Esto demuestra que una subdivisión basada únicamente en tamaño de textura o distancia no captura todo el problema.
+
+Finalmente, activa la cuantización de vértices y el muestreo nearest por separado. Observa los cambios de silueta y los saltos de texel. La combinación de los tres efectos explica gran parte del carácter visual de estos juegos, sin necesidad de atribuirlo a un único defecto genérico.
+
+* Conclusiones
+
+La interpolación afín no es una versión incorrecta de la interpolación lineal. Es perfectamente correcta cuando el atributo debe ser lineal en pantalla o cuando la proyección no introduce variación de profundidad. Lo incorrecto es aplicar esa interpolación a un atributo definido sobre una superficie proyectiva y esperar que conserve su significado tridimensional.
+
+La primera PlayStation convierte esta diferencia matemática en una restricción arquitectónica visible. Su formato de primitivas y la separación entre transformación y dibujo obligaban al software a compensar la información que ya no estaba disponible en el rasterizador.
+
+La subdivisión geométrica aproxima una función racional mediante funciones lineales por regiones. Es una idea que sigue apareciendo en gráficos modernos, desde la teselación hasta las aproximaciones adaptativas de funciones complejas. Entender el error permite gastar triángulos allí donde importan, en lugar de aumentar indiscriminadamente la complejidad de toda la escena.
+
+* Referencias originales
+
+- Sony Computer Entertainment, [[https://psx.arthus.net/sdk/Psy-Q/DOCS/LIBOVR46.PDF][Run-Time Library Overview, Psy-Q SDK 4.6]], Basic Graphics Library, sección Primitive Division, página impresa 8-33 y siguientes. Manual histórico conservado en un archivo externo.
+- Paul S. Heckbert y Henry P. Moreton, [[https://publications.ri.cmu.edu/storage/publications/pub_files/pub1/heckbert_paul_1991_1/heckbert_paul_1991_1.pdf][Interpolation for Polygon Texture Mapping and Shading]], 1991. Capítulo técnico original sobre interpolación racional.
+- Paul S. Heckbert, [[https://www2.eecs.berkeley.edu/Pubs/TechRpts/1989/5504.html][Fundamentals of Texture Mapping and Image Warping]], informe UCB/CSD-89-516, 1989. Tesis original sobre transformaciones y remuestreo de texturas.
+
+Los ejemplos son implementaciones didácticas propias, no código original de Sony. No se han ejecutado ni contrastado con capturas de hardware real. Las cifras de error proceden de las derivaciones matemáticas, no de benchmarks.
