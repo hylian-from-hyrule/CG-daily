@@ -1,0 +1,351 @@
+#+TITLE: Ray tracing híbrido: consultas de rayos, BVH y visibilidad secundaria
+#+DATE: 2026-11-30
+#+LANGUAGE: es
+#+FILETAGS: :moderno:gpu:raytracing:vulkan:direct3d12:
+
+* El regreso del rayo
+
+Durante décadas los motores interactivos han utilizado rasterización para responder a una pregunta: qué superficie aparece en cada posición de pantalla. Proyectar triángulos y comparar profundidades es una solución extraordinariamente eficiente cuando todos los rayos de visión parten de una cámara común. La GPU puede recorrer superficies y generar fragmentos de manera incremental sin buscar todos los objetos del mundo para cada píxel.
+
+Pero una vez conocida la superficie visible, aparece una segunda pregunta: qué otras superficies pueden verse desde ella. Para calcular la sombra de una luz debemos determinar si existe un obstáculo entre ambos puntos. Para calcular un reflejo debemos determinar qué objeto aparece en una dirección distinta de la dirección de cámara. Son problemas de visibilidad secundaria, que ya no comparten necesariamente un origen común.
+
+Los motores tradicionales han resuelto estos problemas con representaciones auxiliares. Un shadow map rasteriza la escena desde una luz. Un cubemap representa el entorno alrededor de un punto. Screen-space reflections busca intersecciones utilizando la profundidad de cámara. Todas estas técnicas son útiles, pero representan subconjuntos de la información geométrica disponible.
+
+A partir de 2018, DirectX Raytracing y las primeras GPU con aceleración dedicada de intersecciones acercaron al motor interactivo una operación distinta: preguntar directamente por la geometría atravesada por un rayo. En 2020, Vulkan ratificó sus extensiones de aceleración geométrica, pipelines de ray tracing y consultas inline. DXR 1.1 introdujo también consultas inline en HLSL.
+
+El objetivo de este capítulo no es sustituir toda la rasterización. Vamos a construir conceptualmente un renderizador que mantiene su G-buffer convencional y utiliza rayos para resolver sombras y reflejos selectivos. La idea es similar a añadir una nueva operación de visibilidad a un shader existente.
+
+* Geometría de un rayo
+
+Un rayo se representa por un origen O, una dirección D y un intervalo válido de parámetros:
+
+\[
+R(t)=O+tD,\qquad t_{\min}\leq t\leq t_{\max}.
+\]
+
+Si D tiene longitud unidad, t expresa distancia en las unidades del mundo. En caso contrario, el parámetro sigue siendo válido pero no equivale directamente a una distancia. Esta distinción importa al transformar rayos entre sistemas de coordenadas.
+
+Para una luz puntual situada en L y una superficie situada en P, podemos elegir
+
+\[
+D=\frac{L-P}{\|L-P\|},\qquad t_{\max}=\|L-P\|.
+\]
+
+Un obstáculo más allá de la luz no debe producir sombra. Para una luz direccional definimos la dirección hacia la fuente y un límite suficientemente grande para cubrir la región de escena pertinente.
+
+En un reflejo especular ideal, si I es la dirección incidente hacia la superficie y N la normal unitaria:
+
+\[
+D=I-2(I\cdot N)N.
+\]
+
+La fórmula resta dos veces la componente normal del vector. Su componente tangencial permanece intacta. Para una superficie rugosa no existe una sola dirección de reflexión representativa; debemos muestrear una distribución de direcciones y estimar la integral de iluminación.
+
+** Intersección con una caja
+
+Antes de comprobar triángulos individuales podemos descartar regiones enteras mediante cajas alineadas con los ejes, AABB. Para cada eje conocemos las dos coordenadas que delimitan la caja. Resolver la ecuación del rayo para ambas coordenadas produce dos valores de t. Ordenarlos define el intervalo en el que el rayo está dentro de la franja correspondiente a ese eje.
+
+La intersección de las tres franjas produce:
+
+\[
+t_{\rm enter}=\max(t_{\min},t_{x0},t_{y0},t_{z0}),
+\quad
+t_{\rm exit}=\min(t_{\max},t_{x1},t_{y1},t_{z1}).
+\]
+
+Existe intersección si el intervalo resultante no está vacío. El siguiente ejemplo evita dividir por cero cuando la dirección es paralela a una cara.
+
+#+begin_src cpp
+#include <algorithm>
+#include <array>
+using Vec = std::array<float,3>;
+struct Box { Vec lo, hi; };
+struct Ray { Vec o, d; float tmin, tmax; };
+
+bool intersects(const Box& box, const Ray& r) {
+    float a=r.tmin, b=r.tmax;
+    for (int i=0;i<3;++i) {
+        if (r.d[i]==0.0f) {
+            if (r.o[i]<box.lo[i] || r.o[i]>box.hi[i])
+                return false;
+            continue;
+        }
+        float x=(box.lo[i]-r.o[i])/r.d[i];
+        float y=(box.hi[i]-r.o[i])/r.d[i];
+        if (x>y) std::swap(x,y);
+        a=std::max(a,x);
+        b=std::min(b,y);
+        if (a>b) return false;
+    }
+    return true;
+}
+#+end_src
+
+Este código es un modelo didáctico para valores finitos. Un rasterizador de producción debe considerar errores de redondeo, cajas conservadoras y direcciones extremas. Una caja demasiado pequeña puede eliminar una geometría realmente intersectada, un error mucho más grave que visitar algún nodo adicional.
+
+** Intersección con un triángulo
+
+Un punto de un triángulo ABC puede expresarse como A+u(B-A)+v(C-A). Los parámetros cumplen u y v no negativos y u+v no superior a uno. Igualar esta expresión a O+tD produce un sistema lineal de tres ecuaciones con tres incógnitas.
+
+Sea E1=B-A y E2=C-A. El método de Möller y Trumbore resuelve el sistema mediante productos vectoriales y escalares. Definimos p=D cruz E2, det=E1 punto p y s=O-A. Entonces:
+
+\[
+u=\frac{s\cdot p}{det},\quad
+v=\frac{D\cdot(s\times E_1)}{det},\quad
+t=\frac{E_2\cdot(s\times E_1)}{det}.
+\]
+
+Un determinante nulo indica que no hay una solución puntual única. Tras validar el intervalo de t y los pesos baricéntricos, podemos recuperar cualquier atributo interpolado en la superficie. Por ejemplo, las UV se calculan con los pesos (1-u-v,u,v).
+
+No debemos interpretar este algoritmo como una descripción del circuito de una GPU comercial concreta. Las APIs modernas definen el comportamiento observable de las intersecciones, pero el formato interno de las estructuras y los detalles del hardware pertenecen a la implementación.
+
+* BVH: evitar probar todos los triángulos
+
+Una escena con un millón de triángulos y dos millones de píxeles produciría dos billones de pruebas de intersección por fotograma si cada rayo se enfrentara a toda la escena. La solución es organizar los triángulos en una jerarquía espacial.
+
+Una Bounding Volume Hierarchy contiene cajas que envuelven grupos de primitivas. Cada nodo interno contiene referencias a sus hijos. Si un rayo no atraviesa la caja de un nodo, tampoco puede alcanzar ninguna primitiva contenida en él.
+
+En una implementación inicial podemos dividir los centroides de triángulos por su eje de mayor extensión y construir dos grupos con tamaños similares. La división por mediana produce un árbol razonablemente equilibrado pero no garantiza que las cajas de los hijos se separen bien. Si ambas cubren una gran región común, muchos rayos deberán visitar ambas ramas.
+
+** Surface Area Heuristic
+
+Una heurística de construcción más sofisticada aproxima el coste esperado de recorrer un nodo usando las áreas superficiales de las cajas:
+
+\[
+C=C_T+
+\frac{A_L}{A_P}N_L C_I+
+\frac{A_R}{A_P}N_R C_I.
+\]
+
+Aquí C_T es el coste de visitar el nodo; C_I, el coste de probar una primitiva; A_P, el área de la caja padre; A_L y A_R, las áreas hijas; y N_L y N_R, sus números de primitivas. La fórmula supone una distribución idealizada de rayos y emplea la relación de áreas como aproximación probabilística.
+
+Una caja con lados a,b,c tiene área 2(ab+bc+ca). Una división que minimiza el área total ponderada puede ser preferible a otra que produce dos grupos del mismo tamaño. También podemos comparar el coste con el de dejar todas las primitivas en una hoja.
+
+Por ejemplo, con 100 primitivas y un área padre de 100 unidades cuadradas, una división en grupos de 50 con áreas 60 y 60 da un coste de intersecciones esperado de 60 unidades. Una división en grupos de 25 y 75 con áreas 10 y 45 da 36.25. Aunque la segunda rama es mayor, la distribución espacial es mejor según este modelo.
+
+El recorrido de un BVH no tiene garantizado coste logarítmico para cualquier escena. En el peor caso puede recorrer casi todos los nodos. Las jerarquías con mucho solapamiento, los triángulos muy largos y las deformaciones intensas pueden perjudicar el rendimiento.
+
+* Dos niveles de aceleración
+
+Las APIs distinguen estructuras inferiores, BLAS, y estructuras superiores, TLAS. Una BLAS organiza la geometría de una o varias mallas. Una TLAS contiene instancias de BLAS con transformaciones y metadatos. Si diez árboles comparten una malla, podemos construir una BLAS para esa malla y diez instancias.
+
+Esta separación permite mover objetos rígidos sin reconstruir de nuevo sus triángulos. La TLAS se actualiza o reconstruye para reflejar las nuevas posiciones. En cambio, un personaje cuya piel se deforma puede necesitar actualizar o reconstruir su BLAS después de calcular sus vértices animados.
+
+Sea M una transformación afín de objeto a mundo, con parte lineal A y traslación B. El rayo en coordenadas locales queda definido por
+
+\[
+O'=A^{-1}(O-B),\qquad D'=A^{-1}D.
+\]
+
+Observe que el parámetro t se conserva:
+
+\[
+A^{-1}(R(t)-B)=O'+tD'.
+\]
+
+Normalizar D' después de esta operación sin ajustar los límites de t sería incorrecto, especialmente cuando la instancia tiene escala no uniforme. La transformación de normales requiere además la inversa transpuesta de la parte lineal.
+
+La aplicación debe garantizar que las direcciones de dispositivo y la memoria de las BLAS referenciadas continúan siendo válidas mientras se usa la TLAS. Compactar o sustituir una BLAS puede exigir actualizar sus referencias. Liberar su almacenamiento mientras un fotograma anterior sigue ejecutándose es una carrera de memoria, aunque la CPU ya haya creado una versión nueva.
+
+* Construcción en Vulkan
+
+La primera tarea es comprobar las extensiones y características. No basta con que una GPU anuncie soporte genérico de ray tracing. Para consultas inline necesitamos la característica correspondiente a rayQuery y accelerationStructure, además de las dependencias aplicables a la versión de Vulkan utilizada.
+
+#+begin_src cpp
+VkPhysicalDeviceRayQueryFeaturesKHR rq{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+VkPhysicalDeviceAccelerationStructureFeaturesKHR as{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+VkPhysicalDeviceBufferDeviceAddressFeatures addr{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+VkPhysicalDeviceFeatures2 f{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+f.pNext=&rq;
+rq.pNext=&as;
+as.pNext=&addr;
+vkGetPhysicalDeviceFeatures2(physicalDevice,&f);
+bool supported=rq.rayQuery &&
+               as.accelerationStructure &&
+               addr.bufferDeviceAddress;
+#+end_src
+
+La aplicación debe comprobar también las extensiones de dispositivo, habilitar las características al crear el dispositivo y cargar las funciones necesarias. El ejemplo sólo ilustra la consulta. No crea ningún recurso.
+
+La construcción de una BLAS comienza describiendo los formatos y direcciones de los vértices e índices mediante VkAccelerationStructureGeometryKHR. A continuación se consulta vkGetAccelerationStructureBuildSizesKHR para conocer el tamaño de almacenamiento del resultado y del área temporal de construcción.
+
+El almacenamiento de la estructura usa ACCELERATION_STRUCTURE_STORAGE_BIT_KHR. Los buffers de entrada de la construcción deben tener los usos apropiados, incluido ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR y direcciones de dispositivo cuando corresponda. El scratch buffer necesita la alineación indicada por minAccelerationStructureScratchOffsetAlignment. La asignación de memoria que vaya a proporcionar direcciones de dispositivo debe realizarse con las opciones correspondientes.
+
+Tras crear la estructura con vkCreateAccelerationStructureKHR podemos registrar la construcción:
+
+#+begin_src cpp
+// info, range y scratchAddress preparados previamente.
+info.dstAccelerationStructure=blas;
+info.scratchData.deviceAddress=scratchAddress;
+const VkAccelerationStructureBuildRangeInfoKHR*
+    ranges[]={&range};
+vkCmdBuildAccelerationStructuresKHR(
+    cmd,1,&info,ranges);
+#+end_src
+
+El driver escoge la representación interna de la jerarquía. Podemos expresar preferencias por construcción rápida o recorrido rápido y permitir actualizaciones o compactación. Estos indicadores tienen implicaciones de memoria y tiempo que deben medirse en cada hardware.
+
+** Sincronización
+
+Una construcción de BLAS seguida de construcción de TLAS necesita una dependencia entre la escritura de la primera y su lectura por la segunda. Una construcción seguida de consulta desde compute necesita otra dependencia para que el shader vea el resultado.
+
+#+begin_src cpp
+VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+b.srcStageMask=
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+b.srcAccessMask=
+    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+b.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+b.dstAccessMask=
+    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+d.memoryBarrierCount=1;
+d.pMemoryBarriers=&b;
+vkCmdPipelineBarrier2(cmd,&d);
+#+end_src
+
+Si el consumidor es un fragment shader hay que cambiar la etapa destino. Si es otra construcción, la etapa destino será la de construcción de estructuras. La reutilización de scratch también requiere dependencias adecuadas. Entre colas distintas son necesarios los mecanismos de sincronización entre colas y las transferencias de propiedad pertinentes.
+
+Una buena integración en un render graph declara la construcción como productora de la estructura, y los pases de iluminación como lectores. El grafo debe conocer que el buffer representa una estructura de aceleración y no tratarlo simplemente como una textura o un buffer uniforme.
+
+* Una sombra mediante ray query
+
+El primer efecto recomendable es una sombra binaria sobre geometría opaca. El shader ya conoce P y N gracias al G-buffer. Sólo necesita determinar si puede alcanzar la luz. No requiere recuperar el material del obstáculo.
+
+#+begin_src glsl
+#version 460
+#extension GL_EXT_ray_query : require
+layout(set=0,binding=0)
+uniform accelerationStructureEXT scene;
+
+bool visible(vec3 P, vec3 N, vec3 L) {
+    vec3 O=P+N*0.001;
+    vec3 delta=L-O;
+    float dist=length(delta);
+    if (dist<=0.002) return true;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,scene,
+        gl_RayFlagsOpaqueEXT |
+        gl_RayFlagsTerminateOnFirstHitEXT |
+        gl_RayFlagsSkipAABBEXT,
+        0xff,O,0.0,delta/dist,dist-0.001);
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q,true)
+        ==gl_RayQueryCommittedIntersectionNoneEXT;
+}
+#+end_src
+
+El ejemplo presupone una escena exclusivamente de triángulos opacos y unidades de mundo moderadas. Se omiten objetos procedurales. Forzar opacidad en una escena con hojas recortadas mediante alpha convertiría cada cuadrilátero de vegetación en un obstáculo completo.
+
+La consulta inline continúa en el mismo shader y devuelve información al programa que la inició. No necesita lanzar un shader de impacto separado mediante una shader binding table. Podemos utilizarla en un pase compute de iluminación o dentro de un fragment shader.
+
+Para sombras sólo necesitamos cualquier intersección válida, no necesariamente la más cercana. Terminar al encontrar un obstáculo puede ahorrar recorrido. Para reflejos debemos mantener la búsqueda del impacto más cercano; utilizar indiscriminadamente el mismo indicador produciría resultados incorrectos.
+
+** El problema de la autointersección
+
+El punto reconstruido desde un depth buffer tiene precisión finita. También existe error al transformar vértices y calcular intersecciones. Si originamos el rayo exactamente sobre la superficie, puede volver a intersectarla a una distancia diminuta.
+
+Desplazar el origen en la dirección de la normal geométrica es una primera solución, pero 0.001 no es una constante universal. En un mundo enorme puede redondearse a cero y, en un modelo diminuto, puede saltarse objetos realmente próximos. Una implementación robusta calcula márgenes a partir de las magnitudes de las posiciones y sus errores numéricos. La normal geométrica determina el lado del desplazamiento; la normal modificada por normal mapping no necesariamente representa ese lado.
+
+* De sombras duras a luces de área
+
+Una fuente puntual ofrece visibilidad binaria. Para una fuente extensa debemos integrar su superficie emisora. Un punto parcialmente oculto puede recibir luz de unas partes de la fuente y no de otras.
+
+Para una luz de área, una expresión de iluminación directa es
+
+\[
+L_o=\int_A f_r L_e V
+\frac{\cos\theta_P\cos\theta_L}{r^2}\,dA.
+\]
+
+Los cosenos representan las orientaciones de la superficie receptora y emisora; r es la distancia; V vale cero o uno según la visibilidad. Al muestrear uniformemente una luz de área A, su densidad es 1/A y podemos estimar la integral mediante
+
+\[
+\widehat L_o=\frac{A}{M}\sum_{i=1}^{M}
+ f_{r,i}L_{e,i}V_i
+ \frac{\cos\theta_{P,i}\cos\theta_{L,i}}{r_i^2}.
+\]
+
+La visibilidad media por sí sola no equivale siempre a la iluminación correcta porque los demás factores pueden variar entre muestras. La media de visibilidades es útil como aproximación cuando los factores geométricos y radiométricos cambian poco.
+
+Con una muestra por píxel las penumbras presentan ruido. Para muestras independientes con varianza finita, la desviación típica de la media disminuye aproximadamente como uno dividido por la raíz cuadrada del número de muestras. Reducir el ruido a la mitad exige cuatro veces más muestras. Por eso los motores interactivos recurren a filtrado espacial y temporal en lugar de aumentar indefinidamente el número de rayos.
+
+El filtro debe tener en cuenta profundidad, normales, movimiento y cambios de visibilidad. Si mezcla indiscriminadamente píxeles vecinos, puede extender una sombra a través de una discontinuidad geométrica. Si acumula historia sin rechazar desoclusiones, puede dejar sombras fantasma.
+
+* Reflejos y acceso a materiales
+
+Cuando una consulta devuelve un triángulo comprometido, podemos recuperar índices de instancia, geometría y primitiva, además de coordenadas baricéntricas. Estos datos permiten localizar los atributos en buffers administrados por el motor.
+
+El identificador de instancia puede apuntar a una tabla de objetos. El índice de geometría identifica una sección de la malla, y el índice de primitiva selecciona el triángulo dentro de esa sección. No se debe suponer que todos los índices de primitivas son índices globales del buffer de toda la escena.
+
+Para recuperar la posición de impacto en mundo usamos O+tD. Para las UV buscamos los tres índices del triángulo y calculamos
+
+\[
+uv=(1-u-v)uv_0+u\,uv_1+v\,uv_2.
+\]
+
+A continuación evaluamos el material mediante descriptores y buffers. En un reflejo, encontrar el objeto no basta: debemos calcular qué radiancia devuelve en dirección al punto que originó el rayo. Una primera implementación puede emplear la iluminación directa del objeto y una aproximación ambiental.
+
+Si la consulta falla, podemos recurrir a un mapa de entorno. Si acierta, recuperamos geometría que quizá no estaba visible para la cámara principal, una ventaja fundamental frente a screen-space reflections. Sin embargo, la estructura de aceleración sólo conoce los objetos que el motor ha decidido incluir. Una malla omitida o un nivel de detalle muy simplificado seguirá produciendo discrepancias.
+
+Los rayos secundarios no disponen necesariamente de derivadas de pantalla útiles para elegir el mipmap de un material. Es posible utilizar un nivel explícito, estimar el tamaño de la huella del rayo mediante conos o transportar diferenciales. Elegir siempre mip cero puede causar ruido, aliasing y accesos de memoria innecesarios.
+
+* Equivalente en Direct3D 12
+
+En DXR 1.1, RayQuery permite efectuar una consulta análoga desde HLSL con shader model compatible. La aplicación consulta D3D12_FEATURE_D3D12_OPTIONS5 y verifica que RaytracingTier alcanza 1.1.
+
+#+begin_src hlsl
+RaytracingAccelerationStructure Scene : register(t0);
+
+bool Occluded(float3 origin, float3 direction,
+              float distanceToLight) {
+    RayDesc r;
+    r.Origin=origin;
+    r.Direction=direction;
+    r.TMin=0.001;
+    r.TMax=distanceToLight-0.001;
+    if (r.TMax<=r.TMin) return false;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE |
+             RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
+             RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(Scene,RAY_FLAG_NONE,0xff,r);
+    while(q.Proceed()) {}
+    return q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
+}
+#+end_src
+
+El código supone una dirección normalizada y triángulos opacos. Para geometría no opaca habría que procesar candidatos, recuperar sus UV y decidir si aceptar el impacto según el alpha del material. Esa evaluación adicional puede generar divergencia y accesos costosos a memoria.
+
+La construcción de estructuras sigue un esquema parecido al de Vulkan: se describen entradas, se consultan tamaños con GetRaytracingAccelerationStructurePrebuildInfo y se ejecuta BuildRaytracingAccelerationStructure. La aplicación debe mantener los estados de recursos y las barreras requeridas entre construcción y lectura.
+
+A diferencia de las consultas inline, un pipeline completo de ray tracing puede seleccionar programas de impacto y de fallo mediante tablas de shaders. Resulta atractivo cuando los materiales son muy heterogéneos o la aplicación se beneficia de una organización específica de sus programas. No se debe suponer que uno de los dos enfoques es siempre más rápido.
+
+* Presupuesto de rayos y laboratorio
+
+A 1920 por 1080 hay aproximadamente 2.07 millones de píxeles. Una sombra por píxel a 60 FPS supone 124 millones de rayos por segundo. A 4K serían aproximadamente 498 millones. Estas cifras representan consultas solicitadas, no rendimiento medido ni capacidad garantizada de un dispositivo.
+
+Podemos reducir el número de consultas seleccionando luces relevantes, omitiendo píxeles de fondo y superficies orientadas en sentido contrario a la luz, y evaluando reflejos a resolución reducida. Una clasificación por rugosidad puede reservar rayos para materiales que realmente se benefician de ellos.
+
+Construye una escena con suelo, obstáculos simples y una luz puntual animada. Comienza comparando sombras rasterizadas y sombras de ray query. Añade después una luz de área y varía el número de muestras por píxel. Finalmente incorpora un espejo que refleje un objeto fuera de pantalla.
+
+Mide de forma separada la actualización de BLAS, construcción de TLAS, recorrido de consultas y filtrado. Utiliza timestamps de GPU y evita bloqueos de CPU al recoger los resultados. Prueba geometría estática y animada. Para evaluar coherencia, compara rayos de sombra paralelos con rayos de reflexión desde materiales de rugosidad elevada.
+
+Una consulta cercana que termina rápidamente no tiene el mismo coste que un rayo que atraviesa una escena compleja sin encontrar nada. Las unidades SIMD pueden tener carriles que finalizan en momentos distintos. El coste depende de la jerarquía, los patrones de acceso, la divergencia, los materiales y el hardware.
+
+* Conclusiones
+
+El ray tracing híbrido no enfrenta dos técnicas incompatibles. Mantiene la rasterización para aquello que resuelve con eficiencia y utiliza una estructura espacial para responder a preguntas de visibilidad que no se ajustan a la cámara principal.
+
+Las consultas inline permiten adoptar esta arquitectura sin reemplazar todo el pipeline de materiales. Su simplicidad de programación no elimina los problemas de gestión de memoria, precisión geométrica, construcción de BVH y filtrado. El resultado depende tanto de esas actividades como del coste de la intersección propiamente dicha.
+
+* Fuentes primarias
+
+- Khronos, [[https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_ray_query.html][VK_KHR_ray_query]], extensión ratificada en noviembre de 2020.
+- Microsoft, [[https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html][DirectX Raytracing Functional Specification]], secciones de estructuras de aceleración e inline raytracing.
+
+Los fragmentos de código son propios y didácticos. No se han compilado ni probado sobre una GPU. Las cifras de carga son cálculos teóricos, no benchmarks.
