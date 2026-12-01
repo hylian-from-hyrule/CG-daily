@@ -1,0 +1,331 @@
+#+TITLE: Quake y los lightmaps: iluminar un mundo sin calcular la luz en cada píxel
+#+DATE: 2026-12-01
+#+LANGUAGE: es
+#+FILETAGS: :historia:retro:quake:iluminacion:opengl:
+
+* El problema que la geometría no resolvía
+
+En 1996 Quake introdujo un mundo de habitaciones, escaleras, túneles y plataformas que podían observarse desde cualquier orientación. El reto no consistía únicamente en proyectar correctamente los polígonos. Un escenario compuesto por superficies perfectamente texturizadas pero iluminadas de manera uniforme resulta difícil de interpretar: las esquinas desaparecen visualmente, las habitaciones carecen de profundidad y una lámpara dibujada en una pared no parece iluminar nada.
+
+La iluminación por vértice, disponible en numerosos sistemas de la época, permitía asignar una intensidad a cada esquina de un polígono e interpolarla. Sin embargo, una pared rectangular de cuatro vértices no puede representar con ese método una pequeña zona luminosa en su centro sin introducir más geometría. Una sombra proyectada sobre el interior de la pared presenta el mismo problema. Subdividir la geometría para representar iluminación aumenta el coste de transformación, clipping y preparación de primitivas incluso cuando la silueta de la pared sigue siendo un rectángulo.
+
+La alternativa consiste en desacoplar la resolución de iluminación de la resolución geométrica. Podemos almacenar la luz en una imagen asociada a la superficie, del mismo modo que almacenamos el color de los ladrillos en otra imagen. La textura de ladrillos se repite por todo el escenario, mientras que la iluminación es particular de cada pared.
+
+Esta separación tiene una consecuencia económica importante. La textura de material necesita suficiente detalle para representar grietas, juntas y suciedad. La iluminación difusa de una habitación suele variar a una escala mayor. No necesitamos gastar la misma cantidad de memoria en ambas señales.
+
+En este capítulo estudiaremos el lightmap, la construcción de una superficie iluminada en software y el cambio de arquitectura que permitió GLQuake. No es una descripción de todas las variantes posteriores del motor: nos interesa entender cómo resolver el problema fundamental con las restricciones de memoria y cálculo de mediados de los noventa.
+
+* Separar material e iluminación
+
+Consideremos una superficie difusa ideal con reflectancia RGB rho. Si recibe irradiancia E, la radiancia saliente en cualquier dirección del hemisferio superior es
+
+\[
+L_o=\frac{\rho E}{\pi}.
+\]
+
+La división entre pi pertenece al modelo lambertiano físicamente normalizado. En un motor de juegos podemos incorporar esa constante en la definición de nuestra textura de iluminación y escribir simplemente
+
+\[
+C(s,t)=T(s,t)B(s,t).
+\]
+
+T representa el material y B representa un factor de iluminación. Esta segunda ecuación es un modelo de composición, no una afirmación de que Quake utilizara unidades radiométricas físicas. El motor histórico trabaja con intensidades discretas, tablas de color y convenciones de brillo propias.
+
+Imaginemos una pared de 256 por 128 texels. Su material puede ser una textura repetida de 64 por 64. La iluminación, en cambio, puede almacenarse sobre una cuadrícula con separación de 16 texels de material. Si incluimos ambos extremos, necesitamos 17 por 9 muestras, es decir, 153 valores. Una imagen de iluminación a resolución completa necesitaría 32768 valores. La reducción supera un factor de 200 en este ejemplo.
+
+La cuadrícula de iluminación no debe confundirse con los píxeles de pantalla. Una pared puede ocupar veinte píxeles cuando está lejos y cien mil cuando estamos junto a ella. Su lightmap sigue teniendo la misma resolución. Es una representación definida sobre la superficie, independiente de la cámara.
+
+En el código original de Quake, las dimensiones de esta cuadrícula se calculan a partir de las extensiones de textura de cada superficie, dividiendo por dieciséis y añadiendo una muestra. El valor adicional es necesario para interpolar el último intervalo completo. Si sólo guardáramos dieciséis muestras para dieciséis intervalos, faltaría la condición de borde final.
+
+* Coordenadas de una superficie
+
+** De tres dimensiones a dos
+
+Una cara plana puede parametrizarse mediante dos vectores de textura S y T y dos desplazamientos. Para una posición P del mundo:
+
+\[
+s=P\cdot S+s_0,\qquad t=P\cdot T+t_0.
+\]
+
+Los vectores no tienen por qué ser unitarios: su magnitud determina la escala de la textura. Tampoco es obligatorio que coincidan con los ejes del mundo. Una pared inclinada puede utilizar una base de textura orientada de acuerdo con su geometría.
+
+Para construir el lightmap necesitamos conocer el intervalo de coordenadas que ocupa la cara. Calculamos los mínimos y máximos de s y t sobre sus vértices. Después alineamos el mínimo hacia abajo y el máximo hacia arriba a múltiplos de dieciséis.
+
+Por ejemplo, si s recorre desde -7 hasta 103, el mínimo alineado es -16 y el máximo alineado es 112. La extensión es 128 y el número de muestras es nueve. La coordenada local del lightmap es
+
+\[
+q_s=(s-s_{\min})/16.
+\]
+
+La muestra cero corresponde a s=-16, y la muestra ocho corresponde a s=112. Las posiciones fuera del contorno real de la cara pueden ocupar parte de la cuadrícula rectangular. Es un pequeño desperdicio que simplifica el almacenamiento y la interpolación.
+
+El siguiente código ilustra la preparación de un intervalo. Utilizamos floor y ceil explícitamente para que los valores negativos no dependan del truncamiento de una conversión a entero.
+
+#+begin_src cpp
+#include <cmath>
+struct AxisGrid {
+    int origin;
+    int samples;
+};
+AxisGrid makeGrid(float lo, float hi) {
+    int a=int(std::floor(lo/16.0f));
+    int b=int(std::ceil(hi/16.0f));
+    return {16*a,b-a+1};
+}
+#+end_src
+
+En una herramienta de producción debemos validar los límites, evitar desbordamientos y tratar las caras degeneradas. Una superficie enorme puede requerir subdivisión o un almacenamiento diferente. No debemos suponer que cualquier extensión arbitraria cabe en los buffers temporales de un motor histórico.
+
+** Volver al espacio tridimensional
+
+Para calcular la luz de una muestra necesitamos su posición en el mundo. Si la cara pertenece al plano N punto P = d, podemos resolver simultáneamente las tres ecuaciones:
+
+\[
+S\cdot P=s-s_0,\quad
+T\cdot P=t-t_0,\quad
+N\cdot P=d.
+\]
+
+Esto constituye un sistema lineal de tres incógnitas. Si S, T y N son linealmente independientes, la matriz formada por sus filas es invertible. Podemos invertirla una vez por cara y obtener todas las posiciones de la cuadrícula mediante incrementos.
+
+Esta formulación es útil incluso si nuestro editor trabaja con coordenadas UV normalizadas. La herramienta de iluminación debe conocer la correspondencia entre una muestra bidimensional y una posición tridimensional. De lo contrario no puede calcular distancias a luces ni comprobar si una pared interrumpe el camino.
+
+* Calcular la iluminación antes de jugar
+
+La construcción offline permite dedicar mucho más tiempo a cada muestra que durante un fotograma. Para cada posición P de una superficie y cada luz puntual L, un modelo difuso sencillo puede calcular
+
+\[
+B(P)=\sum_j V_j
+\frac{I_j\max(0,N\cdot D_j)}{r_j^2},
+\]
+
+donde r es la distancia a la luz, D la dirección normalizada hacia ella y V una función de visibilidad. El valor V es cero si existe un obstáculo y uno si el camino está libre.
+
+Este modelo sirve para construir nuestro propio generador de lightmaps. No pretende reproducir las fórmulas exactas de atenuación de las herramientas originales de Quake. Una herramienta histórica puede elegir caídas lineales, escalas artísticas o límites de intensidad distintos.
+
+La comprobación de visibilidad puede realizarse recorriendo el BSP del mundo o utilizando una estructura de aceleración independiente. No es necesario que el método utilizado offline coincida con el rasterizador de tiempo real. Podemos incluso utilizar ray tracing para generar las texturas de iluminación de un juego cuyo motor no dispone de ninguna capacidad de trazado de rayos.
+
+El resultado de este proceso puede incluir sombras de geometría estática. También puede incorporar iluminación indirecta si el generador utiliza radiosidad o path tracing. El formato lightmap no impone ninguno de estos algoritmos: sólo almacena el resultado. Por tanto, es incorrecto identificar automáticamente cualquier lightmap con iluminación global físicamente calculada.
+
+Para evitar errores en los bordes, la herramienta debe determinar qué muestras pertenecen a la superficie, desplazar ligeramente los orígenes de rayos cuando proceda y rellenar de manera coherente las muestras próximas al contorno. Una muestra situada accidentalmente detrás de una pared puede producir una mancha oscura que luego se extiende por interpolación.
+
+* Interpolación bilineal
+
+La iluminación almacenada en una cuadrícula es discreta. Para reconstruir valores intermedios podemos utilizar interpolación bilineal. Sean a,b,c,d las cuatro muestras que rodean una posición y x,y las fracciones dentro de la celda:
+
+\[
+B(x,y)=(1-y)((1-x)a+xb)+y((1-x)c+xd).
+\]
+
+Primero interpolamos horizontalmente en las dos filas y después verticalmente. El resultado coincide exactamente con las cuatro muestras en sus esquinas y es continuo al cruzar el borde entre celdas que comparten muestras.
+
+Por ejemplo, con intensidades 20, 100, 60 y 140, el punto central tiene intensidad 80. Si la posición horizontal avanza hasta 0.75 y la vertical permanece en 0.5, el resultado es 100. No necesitamos recalcular ninguna distancia a una luz para obtener estos valores.
+
+La interpolación no recupera detalles que nunca se almacenaron. Una sombra muy fina puede desaparecer si cae entre muestras. Un borde de sombra abrupto se convierte en una transición cuya anchura depende de la cuadrícula. Aumentar la resolución mejora el detalle pero aumenta el tiempo de compilación y la memoria.
+
+La elección de resolución es por tanto una decisión de frecuencia espacial. Una textura de ladrillos contiene cambios rápidos que no tienen por qué aparecer en la señal de iluminación. Al separar las señales podemos conservar los detalles del material aunque el campo luminoso sea suave.
+
+* El problema de la paleta de 256 colores
+
+El renderizador software original debía producir imágenes con colores indexados. Un texel no contenía necesariamente tres componentes RGB listas para multiplicar. Contenía un índice dentro de una paleta.
+
+Multiplicar directamente ese índice por una intensidad no tiene significado cromático. El color número 100 de una paleta no es necesariamente dos veces más brillante que el número 50. Necesitamos una operación que interprete el color y devuelva un índice adecuado.
+
+Una tabla de iluminación resuelve el problema. Para cada nivel de brillo y cada índice de material almacenamos el índice del color de salida. Si tenemos 64 niveles y 256 colores, la tabla ocupa 16384 bytes. Podemos calcularla previamente buscando el color de paleta más cercano al color deseado para cada combinación.
+
+El bucle de dibujo se reduce entonces a obtener un texel, cuantizar la iluminación y consultar la tabla. El código original utiliza una convención de niveles de oscuridad y un colormap específico; nuestro ejemplo emplea niveles crecientes de brillo para facilitar la comprensión.
+
+#+begin_src cpp
+#include <array>
+#include <cstdint>
+struct RGB { int r,g,b; };
+using Palette=std::array<RGB,256>;
+using Table=std::array<uint8_t,64*256>;
+
+Table makeTable(const Palette& p) {
+    Table result{};
+    for(int l=0;l<64;++l) {
+        for(int i=0;i<256;++i) {
+            RGB target{p[i].r*l/63,
+                       p[i].g*l/63,
+                       p[i].b*l/63};
+            int best=0, error=1000000;
+            for(int j=0;j<256;++j) {
+                int r=target.r-p[j].r;
+                int g=target.g-p[j].g;
+                int b=target.b-p[j].b;
+                int e=r*r+g*g+b*b;
+                if(e<error) { error=e; best=j; }
+            }
+            result[l*256+i]=uint8_t(best);
+        }
+    }
+    return result;
+}
+#+end_src
+
+La búsqueda exhaustiva realiza unos cuatro millones de comparaciones, pero sólo necesita ejecutarse al preparar la tabla. La métrica RGB utilizada aquí es sencilla y no representa correctamente todas las diferencias perceptuales. Tampoco preserva entradas especiales de paleta, como los colores que deben mantenerse luminosos. Un motor real puede reservar dichas entradas y tratarlas por separado.
+
+* Surface cache: iluminar antes de rasterizar
+
+La solución más inmediata sería interpolar las coordenadas del material y del lightmap para cada píxel visible, consultar ambas imágenes y combinar sus valores. Pero en una CPU de 1996 esto compite con la corrección de perspectiva, el acceso a memoria y el resto del bucle de rasterización.
+
+Quake separa ambas operaciones mediante una caché de superficies. Construye una imagen temporal que contiene el material repetido y la iluminación ya aplicada sobre la región correspondiente a una cara. Después el rasterizador de pantalla sólo necesita consultar esta imagen compuesta.
+
+La diferencia es fundamental. La composición ocurre en coordenadas de superficie, donde las muestras forman una cuadrícula regular. No hay división de perspectiva durante la construcción de esa imagen. Podemos recorrer sus filas y columnas utilizando incrementos constantes.
+
+La rasterización posterior utiliza la corrección de perspectiva estudiada en un capítulo anterior, pero ya no necesita consultar una segunda textura ni combinar intensidades. Además, si la iluminación y el material permanecen constantes, la imagen compuesta puede reutilizarse en fotogramas sucesivos.
+
+El siguiente ejemplo construye una superficie indexada a resolución completa. Supone que el origen de la textura está alineado con el origen de la cuadrícula, que las dimensiones son positivas y que el lightmap contiene una muestra adicional en cada extremo. Para simplificar no incorpora desplazamientos negativos ni niveles mip.
+
+#+begin_src cpp
+#include <vector>
+#include <algorithm>
+#include <cstdint>
+
+std::vector<uint8_t> buildSurface(
+    int w,int h,
+    const std::vector<uint8_t>& tex,
+    int tw,int th,
+    const std::vector<float>& light,
+    int lw,const Table& table) {
+    std::vector<uint8_t> out(w*h);
+    for(int y=0;y<h;++y) {
+        int iy=y/16;
+        float fy=(y%16)/16.0f;
+        for(int x=0;x<w;++x) {
+            int ix=x/16;
+            float fx=(x%16)/16.0f;
+            int k=iy*lw+ix;
+            float a=light[k]*(1-fx)+light[k+1]*fx;
+            float b=light[k+lw]*(1-fx)
+                   +light[k+lw+1]*fx;
+            float l=a*(1-fy)+b*fy;
+            int level=std::clamp(int(l*63+0.5f),0,63);
+            uint8_t c=tex[(y%th)*tw+x%tw];
+            out[y*w+x]=table[level*256+c];
+        }
+    }
+    return out;
+}
+#+end_src
+
+La implementación presupone intensidades normalizadas entre cero y uno. El ejemplo utiliza operaciones flotantes para que resulte legible. En un camino optimizado podemos calcular incrementos de iluminación por bloque y mantener acumuladores de punto fijo, evitando repetir multiplicaciones y divisiones en cada texel.
+
+La caché tiene un coste: almacenar una imagen particular para cada superficie visible puede consumir mucha más memoria que almacenar sólo sus lightmaps. Por eso no conviene mantener indefinidamente todas las superficies del nivel. Una política de sustitución debe recuperar espacio cuando cambia la región visible.
+
+También es importante elegir la resolución de la imagen compuesta. Si una pared ocupa pocos píxeles, construir su superficie a resolución completa sería un desperdicio. El motor original dispone de cuatro niveles mip para sus texturas y ajusta la dimensión del bloque de iluminación al nivel elegido. Un intervalo de dieciséis texels del nivel original se convierte en ocho, cuatro o dos texels en los niveles sucesivos.
+
+* Cuándo deja de ser válida una superficie
+
+Una caché sólo funciona si podemos determinar qué entradas siguen representando el estado actual. Una superficie iluminada depende de su material, su nivel mip, los estilos de luz que afectan a la cara y las luces dinámicas relevantes.
+
+Una textura animada puede cambiar aunque la geometría no se mueva. Una lámpara intermitente puede modificar la iluminación aunque la textura permanezca constante. Una luz móvil puede iluminar una pared durante un fotograma y abandonarla en el siguiente. En ese último caso también es necesario reconstruir la superficie: conservar el resultado anterior dejaría una mancha luminosa permanente.
+
+En un motor propio podemos representar la clave mediante identificadores y generaciones. Una generación cambia cuando se modifica un recurso. Así evitamos comparar todos los valores de una textura o un lightmap para determinar si una entrada sigue siendo válida.
+
+El rendimiento depende de la relación entre texels compuestos y píxeles realmente dibujados. Si una imagen de 65536 texels sólo se utiliza para dibujar mil píxeles y nunca vuelve a aparecer, construirla resulta poco rentable. Si permanece visible durante decenas de fotogramas, el coste inicial se amortiza. La caché transforma una parte del coste por píxel en coste por cambio de estado.
+
+* Estilos de luz y luces dinámicas
+
+El código original permite asociar varias contribuciones luminosas a una superficie. En lugar de almacenar todas las combinaciones posibles de una lámpara encendida y apagada, podemos almacenar mapas independientes y combinarlos con coeficientes que cambian en el tiempo.
+
+Matemáticamente, si B0 es una contribución constante y B1 corresponde a una lámpara:
+
+\[
+B(P,\tau)=B_0(P)+a(\tau)B_1(P).
+\]
+
+Con a igual a cero desaparece la contribución de la lámpara. Con a igual a uno recuperamos su intensidad original. Los mapas pueden representar patrones espaciales distintos, de modo que no estamos simplemente oscureciendo toda la habitación por igual.
+
+El código histórico acumula contribuciones utilizando escalas de punto fijo. Esto permite modificar la intensidad de un estilo sin volver a calcular la visibilidad offline. No permite mover arbitrariamente la fuente de luz que produjo ese patrón: las sombras almacenadas seguirían correspondiendo a su posición original.
+
+Para luces móviles podemos añadir una contribución aproximada en tiempo real a las muestras de la cuadrícula. Una implementación sencilla proyecta la posición de la luz sobre el plano de la cara y calcula la distancia de cada muestra a ese punto. El resultado se atenúa según la separación respecto al plano y la distancia sobre la superficie.
+
+Esto permite representar destellos locales con un coste proporcional al número de muestras afectadas, no al número de píxeles de pantalla. Sin embargo, no garantiza sombras dinámicas correctas. Una contribución calculada sin comprobar oclusión puede atravesar una pared. Es importante distinguir una luz dinámica de una solución completa de visibilidad dinámica.
+
+* GLQuake: cambiar cálculo por ancho de banda
+
+Con la llegada de aceleradores 3D, la composición de una superficie podía trasladarse a la GPU. El material y el lightmap se convierten en texturas independientes. Una opción compatible con hardware de una sola unidad de textura consiste en dibujar la geometría dos veces: primero el material y después la iluminación mediante blending multiplicativo.
+
+En una formulación simplificada con un lightmap cuyo blanco representa iluminación completa, la segunda pasada puede utilizar el factor de origen GL_ZERO y el factor de destino GL_SRC_COLOR. El resultado es el color previamente almacenado multiplicado por el color de la segunda textura.
+
+El código de GLQuake utiliza convenciones de intensidad y formatos de textura que pueden invertir esta representación, por lo que sus factores concretos no deben copiarse sin entender el significado de los datos. El ejemplo siguiente representa una implementación propia de la ecuación multiplicativa.
+
+#+begin_src cpp
+// Primera pasada: material y profundidad.
+glDisable(GL_BLEND);
+glDepthMask(GL_TRUE);
+drawBaseGeometry();
+
+// Segunda pasada: misma geometria, otras UV.
+glEnable(GL_BLEND);
+glBlendFunc(GL_ZERO,GL_SRC_COLOR);
+glDepthMask(GL_FALSE);
+glDepthFunc(GL_EQUAL);
+drawLightmapGeometry();
+
+glDepthFunc(GL_LESS);
+glDepthMask(GL_TRUE);
+glDisable(GL_BLEND);
+#+end_src
+
+La igualdad de profundidad presupone que ambas pasadas generan exactamente las mismas posiciones y cobertura. En un motor real debemos conservar también el estado de clipping, las transformaciones y el tratamiento de polígonos coplanares. La segunda pasada debe limitarse a las superficies que realmente escribieron la primera.
+
+Con multitexturing podemos combinar las dos imágenes durante una única pasada. Esto evita parte del tráfico de framebuffer y del procesamiento repetido de geometría, a cambio de utilizar dos accesos de textura por fragmento. En hardware moderno resulta natural escribir un fragment shader que multiplique ambas muestras.
+
+* Atlas y coordenadas de muestreo
+
+Crear una textura independiente para cada pared provocaría numerosos cambios de estado y pequeñas asignaciones. GLQuake agrupa los mapas en páginas rectangulares. Un atlas permite que varias superficies compartan una textura física y se distingan mediante coordenadas diferentes.
+
+Si una región comienza en el texel (a,b) de un atlas de dimensiones W,H, y q representa la coordenada local medida en intervalos de muestras, podemos calcular
+
+\[
+u=(a+q_s+0.5)/W,\qquad
+v=(b+q_t+0.5)/H.
+\]
+
+El medio texel sitúa la coordenada sobre el centro de la primera muestra. La textura del material utiliza otra parametrización y puede repetirse sin afectar al atlas.
+
+Cuando activamos filtrado lineal, el muestreo cerca de un límite puede alcanzar una región vecina. Para un atlas moderno conviene añadir bordes duplicados y mantener separación suficiente. Si generamos mipmaps del atlas completo, las regiones pueden mezclarse en niveles inferiores aunque el nivel base tenga un borde correcto. Una alternativa es generar los niveles de cada región por separado o utilizar capas de textura.
+
+El fragment shader moderno es pequeño:
+
+#+begin_src glsl
+#version 330 core
+in vec2 materialUV;
+in vec2 lightUV;
+uniform sampler2D materialTex;
+uniform sampler2D lightAtlas;
+out vec4 color;
+void main() {
+    vec3 base=texture(materialTex,materialUV).rgb;
+    vec3 light=texture(lightAtlas,lightUV).rgb;
+    color=vec4(base*light,1.0);
+}
+#+end_src
+
+Si el material está codificado en sRGB, debemos decodificarlo a espacio lineal antes de multiplicar. El lightmap debe interpretarse de acuerdo con su codificación. Esta recomendación corresponde a un motor moderno; reproducir exactamente el aspecto de Quake puede exigir conservar sus convenciones históricas de brillo y cuantización.
+
+* Un laboratorio para comparar arquitecturas
+
+Construye una habitación rectangular con una textura repetida y una lámpara central. Genera un lightmap mediante rayos de visibilidad contra las paredes. Compara cuadrículas con separaciones de cuatro, ocho, dieciséis y treinta y dos texels. Añade un obstáculo estrecho para observar cuándo su sombra deja de estar representada.
+
+Después implementa dos caminos: uno que construye superficies iluminadas en CPU y otro que combina texturas directamente en GPU. Registra el tiempo de construcción, la memoria ocupada, el número de superficies reconstruidas por fotograma y el tiempo de dibujo. Repite con una cámara inmóvil y con una cámara que recorra habitaciones diferentes.
+
+Finalmente anima un coeficiente de luz. Comprueba que las superficies afectadas se reconstruyen y que las restantes conservan sus entradas de caché. En el camino GPU actualiza únicamente las regiones modificadas del atlas. Mide el coste de esas transferencias además del tiempo de los shaders.
+
+No esperes que los resultados de una CPU actual reproduzcan las proporciones de coste de un Pentium. El experimento permite comprender las dependencias del algoritmo, no establecer un benchmark histórico sin disponer del hardware y las condiciones originales.
+
+* Conclusiones
+
+El lightmap permite representar iluminación espacialmente compleja sin convertir cada cambio de brillo en un vértice. La caché de superficies aprovecha la estabilidad temporal para trasladar trabajo fuera del bucle de rasterización. GLQuake muestra cómo la misma representación puede adaptarse a un hardware con unidades de textura y blending.
+
+La idea sigue vigente: separar señales con resoluciones y frecuencias de actualización distintas permite elegir para cada una su almacenamiento y su método de cálculo. La limitación fundamental es que una representación precalculada no responde automáticamente a cambios de geometría, materiales o visibilidad. Entender qué información permanece válida es tan importante como saber cómo calcularla.
+
+* Referencias primarias
+
+- id Software, [[https://github.com/id-Software/Quake/blob/master/WinQuake/r_surf.c][Quake, WinQuake/r_surf.c]]. Código original publicado: construcción de iluminación y superficies software.
+- id Software, [[https://github.com/id-Software/Quake/blob/master/WinQuake/gl_rsurf.c][Quake, WinQuake/gl_rsurf.c]]. Código original del renderizador OpenGL: composición, atlas y actualización de lightmaps.
+
+Los ejemplos de este capítulo son implementaciones didácticas propias, no transcripciones del código GPL. No se han compilado ni medido en hardware histórico. Las cifras de memoria son cálculos ilustrativos.
