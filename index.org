@@ -3,6 +3,8 @@
 #+STARTUP: overview
 
 * 2026
+** Diciembre
+- <2026-12-01 Tue> [[file:articulos/2026/12/2026-12-01-quake-lightmaps-surface-cache.org][Quake y los lightmaps: iluminar un mundo sin calcular la luz en cada píxel]] :historia:retro:quake:iluminacion:opengl:
 ** Noviembre
 - <2026-11-30 Mon> [[file:articulos/2026/11/2026-11-30-ray-tracing-hibrido.org][Ray tracing híbrido: consultas de rayos, BVH y visibilidad secundaria]] :moderno:gpu:raytracing:vulkan:direct3d12:
 - <2026-11-29 Sun> [[file:articulos/2026/11/2026-11-29-playstation-texturas-afines.org][PlayStation y las texturas afines: por qué se deformaban las superficies en la primera PSX]] :historia:retro:psx:rasterizacion:texturas:cpp:
