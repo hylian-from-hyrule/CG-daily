@@ -4,6 +4,7 @@
 
 * 2026
 ** Diciembre
+- <2026-12-02 Wed> [[file:articulos/2026/12/2026-12-02-gpu-driven-indirect-culling.org][GPU-driven rendering sin mesh shaders: culling, compactación y comandos indirectos]] :moderno:gpu:vulkan:compute:culling:
 - <2026-12-01 Tue> [[file:articulos/2026/12/2026-12-01-quake-lightmaps-surface-cache.org][Quake y los lightmaps: iluminar un mundo sin calcular la luz en cada píxel]] :historia:retro:quake:iluminacion:opengl:
 ** Noviembre
 - <2026-11-30 Mon> [[file:articulos/2026/11/2026-11-30-ray-tracing-hibrido.org][Ray tracing híbrido: consultas de rayos, BVH y visibilidad secundaria]] :moderno:gpu:raytracing:vulkan:direct3d12:
