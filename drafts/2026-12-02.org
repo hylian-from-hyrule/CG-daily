@@ -1,0 +1,349 @@
+#+TITLE: GPU-driven rendering sin mesh shaders: culling, compactación y comandos indirectos
+#+DATE: 2026-12-02
+#+LANGUAGE: es
+#+SLUG: gpu-driven-indirect-culling
+#+FILETAGS: :moderno:gpu:vulkan:compute:culling:
+
+* Cuando dibujar empieza a costar antes de dibujar
+
+Imaginemos un motor que representa una ciudad con cien mil objetos. Cada farola, árbol, ventana y vehículo tiene una transformación, una malla y un material. Aunque la GPU sea capaz de procesar todos los triángulos visibles, preparar el trabajo puede convertirse en el cuello de botella. El procesador principal debe recorrer la escena, comprobar visibilidad, seleccionar niveles de detalle, ordenar materiales y registrar comandos.
+
+Las APIs explícitas de mediados de la década de 2010 redujeron considerablemente parte del trabajo implícito de los drivers. Vulkan y Direct3D 12 permiten controlar la memoria y registrar comandos con mayor previsibilidad. Sin embargo, cambiar de API no elimina por sí solo un algoritmo que visita cien mil objetos y emite una operación por cada uno.
+
+La alternativa que estudiaremos consiste en conservar una representación de la escena en memoria accesible por la GPU y trasladar allí las decisiones repetitivas de visibilidad. El procesador registra un pequeño número de operaciones de alto nivel; un compute shader genera los argumentos que posteriormente consume el pipeline gráfico.
+
+No necesitamos mesh shaders para hacerlo. Los comandos indirectos funcionan con el pipeline tradicional de vértices e índices. El dibujo indirecto ya existía antes de Vulkan; la combinación moderna de compute, buffers de almacenamiento, acceso indexado a recursos y recuentos de comandos generados por la GPU permite organizar un motor completo alrededor de este principio.
+
+El capítulo sobre meshlets de esta colección abordaba la reorganización de la geometría dentro de un pipeline programable. Aquí nos concentraremos en otra escala: seleccionar objetos, construir listas compactas y alimentar el rasterizador convencional. Es una arquitectura especialmente interesante para motores propios que deben funcionar en dispositivos sin soporte de mesh shaders.
+
+* Separar la escena de las órdenes
+
+En un motor tradicional, la representación de un objeto puede contener punteros a recursos, referencias a componentes y métodos virtuales. Esa organización resulta cómoda para lógica de juego, pero no es necesariamente adecuada para un shader que debe examinar miles de objetos simultáneamente.
+
+Una representación GPU-friendly almacena datos numéricos de tamaño conocido. Cada instancia tiene un identificador estable y referencias mediante índices a tablas de transformaciones, mallas y materiales. La geometría puede agruparse en grandes buffers compartidos de vértices e índices.
+
+El registro de una malla describe dónde empieza su geometría, cuántos índices contiene y qué desplazamiento debe aplicarse al índice para localizar los vértices. No hace falta copiar todos los vértices cuando se crea una instancia adicional: basta añadir una transformación y una referencia a la malla.
+
+Conviene distinguir los datos persistentes de los temporales. Las transformaciones, materiales y descripciones de malla sobreviven entre fotogramas. Los resultados del culling, los contadores y las listas de comandos se regeneran. Una escena estática no necesita volver a subir toda su geometría cada vez que cambia la cámara.
+
+La CPU sigue siendo responsable de muchas tareas: streaming, simulación, creación de recursos, planificación de pases y sincronización. GPU-driven no significa eliminar el procesador principal, sino evitar que deba decidir individualmente cada operación de dibujo.
+
+* La prueba de visibilidad más barata
+
+** Planos del frustum
+
+Una cámara perspectiva define un volumen delimitado por seis planos. Si una esfera que contiene un objeto está completamente fuera de cualquiera de esos planos, podemos descartar el objeto sin examinar sus triángulos.
+
+Representamos un plano mediante una normal N orientada hacia el interior y un término d:
+
+\[
+N\cdot X+d=0.
+\]
+
+Si N es unitaria, el valor de la expresión para un punto C es su distancia con signo al plano. Una esfera de centro C y radio r queda completamente fuera cuando
+
+\[
+N\cdot C+d<-r.
+\]
+
+La justificación es que el punto de la esfera más cercano al interior del semiespacio tiene distancia N punto C más d más r. Si incluso ese punto permanece fuera, toda la esfera está fuera.
+
+Si la normal no está normalizada, debemos multiplicar el radio por la longitud de N. Normalizar los seis planos una vez por cámara evita repetir ese cálculo para cada instancia.
+
+Esta prueba es conservadora: puede aceptar una esfera que realmente no intersecta el volumen, especialmente cerca de una esquina. Eso es aceptable. Un falso positivo cuesta trabajo adicional; un falso negativo hace desaparecer geometría visible.
+
+** Extraer los planos de la matriz
+
+Supongamos vectores columna y una matriz M que transforma mundo a clip space. Denotemos sus filas por R0, R1, R2 y R3. En Vulkan, con la convención habitual de profundidad entre cero y uno, las desigualdades homogéneas son
+
+\[
+-w\le x\le w,\qquad -w\le y\le w,\qquad 0\le z\le w.
+\]
+
+Al sustituir las componentes por productos de filas de M con el punto homogéneo, obtenemos los planos izquierdo y derecho como R3+R0 y R3-R0. Los planos verticales son R3+R1 y R3-R1. Los dos límites de profundidad corresponden a R2 y R3-R2.
+
+En OpenGL con su convención clásica de profundidad, el límite inferior cambia a R3+R2. Con reversed-Z se invierte la interpretación física de los límites de profundidad, pero no las desigualdades de clip de la API. Una proyección con plano lejano infinito puede producir un plano degenerado que debe omitirse si no impone restricción.
+
+La extracción depende de la convención algebraica, no del orden de almacenamiento de los elementos en memoria. Confundir una matriz column-major con una multiplicación por vectores fila es una causa frecuente de errores difíciles de diagnosticar.
+
+** Transformar las esferas
+
+El centro local se transforma mediante la matriz de instancia. El radio requiere más cuidado. Para una transformación rígida permanece constante; para una escala uniforme se multiplica por el valor absoluto de la escala.
+
+Si la parte lineal A incluye escala no uniforme y rotación sin cizallamiento, la mayor longitud de sus columnas proporciona la escala máxima. En el caso general, la cota correcta es la mayor singular value de A. Calcularla para cada objeto sería costoso, pero la norma de Frobenius proporciona una cota superior conservadora:
+
+\[
+r_{\rm world}\le r_{\rm local}
+\sqrt{\sum_{i,j} A_{ij}^2}.
+\]
+
+La cota puede resultar demasiado grande. Para una rotación pura introduce un factor de raíz de tres, aunque el radio real no cambia. Por eso interesa aprovechar las propiedades conocidas de las transformaciones del motor en lugar de aplicar siempre la fórmula general.
+
+* El contrato binario del dibujo indirecto
+
+Vulkan define una estructura con cinco campos de 32 bits para dibujar geometría indexada indirectamente. Su significado coincide con los argumentos de un dibujo indexado convencional, pero los valores se leen desde un buffer durante la ejecución.
+
+#+begin_src cpp
+#include <vulkan/vulkan.h>
+#include <cstddef>
+#include <cstdint>
+
+struct Draw {
+    uint32_t indexCount;
+    uint32_t instanceCount;
+    uint32_t firstIndex;
+    int32_t vertexOffset;
+    uint32_t firstInstance;
+};
+
+static_assert(sizeof(Draw)==20);
+static_assert(sizeof(Draw)==
+              sizeof(VkDrawIndexedIndirectCommand));
+static_assert(offsetof(Draw,vertexOffset)==12);
+
+struct alignas(16) Object {
+    float sphere[4]; // centro mundo, radio
+    uint32_t indexCount, firstIndex;
+    int32_t vertexOffset;
+    uint32_t material;
+};
+static_assert(sizeof(Object)==32);
+#+end_src
+
+El campo vertexOffset es un entero con signo. firstIndex expresa un desplazamiento en elementos del index buffer, no en bytes. El primer índice de instancia permite asociar un dibujo a una entrada de la tabla de objetos si se habilita la característica drawIndirectFirstInstance.
+
+El formato de almacenamiento debe coincidir entre C++ y GLSL. Un vec3 puede introducir relleno inesperado; utilizar vec4 para la esfera simplifica la alineación. Las comprobaciones estáticas del lado CPU ayudan, pero también conviene inspeccionar las decoraciones de offsets y array stride del SPIR-V generado.
+
+Un buffer de comandos necesita el uso VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT. Si lo escribe un compute shader mediante un storage buffer, necesita también VK_BUFFER_USAGE_STORAGE_BUFFER_BIT. Si se inicializa mediante una operación de transferencia, hay que añadir el uso correspondiente.
+
+El comando indirecto no contiene un pipeline, un descriptor set ni un cambio de index buffer. Todas las operaciones de una llamada comparten el estado gráfico establecido previamente. Esto obliga a agrupar los objetos por estados compatibles, por ejemplo, opacos de un determinado pipeline y formato de índice.
+
+* Primera versión: un comando por objeto
+
+La implementación más fácil de depurar asigna una posición fija del buffer de comandos a cada objeto. El compute shader escribe instanceCount igual a uno si la esfera supera la prueba, o cero en caso contrario.
+
+#+begin_src glsl
+#version 460
+layout(local_size_x=64) in;
+
+struct Object {
+    vec4 sphere;
+    uint indexCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint material;
+};
+struct Draw {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+layout(std430,set=0,binding=0) readonly buffer Objects {
+    Object objects[];
+};
+layout(std430,set=0,binding=1) writeonly buffer Commands {
+    Draw draws[];
+};
+layout(std140,set=0,binding=2) uniform Camera {
+    vec4 planes[6];
+    uint count;
+} camera;
+
+bool visible(vec4 s) {
+    for(int i=0;i<6;++i) {
+        vec4 p=camera.planes[i];
+        if(dot(p.xyz,s.xyz)+p.w < -s.w)
+            return false;
+    }
+    return true;
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=camera.count) return;
+    Object o=objects[i];
+    draws[i]=Draw(o.indexCount,
+        visible(o.sphere)?1u:0u,
+        o.firstIndex,o.vertexOffset,i);
+}
+#+end_src
+
+La CPU registra un dispatch de techo de N dividido entre 64 grupos. El último grupo puede contener invocaciones que exceden el número de objetos, por lo que la comprobación de límites es indispensable.
+
+A continuación registra vkCmdDrawIndexedIndirect con N comandos y un stride de 20 bytes. El dispositivo debe admitir multiDrawIndirect para ejecutar más de un dibujo en una llamada y respetar maxDrawIndirectCount. El ejemplo presupone también drawIndirectFirstInstance habilitado.
+
+El vertex shader puede utilizar gl_InstanceIndex para recuperar la transformación del objeto, puesto que cada dibujo tiene una sola instancia y firstInstance contiene el identificador original. No debemos confundir este identificador con gl_DrawID, que identifica la posición del dibujo dentro de la llamada y puede cambiar si compactamos la lista.
+
+Esta primera versión evita que los objetos descartados generen primitivas, pero el procesador de comandos todavía debe consumir las entradas correspondientes. Si hay cien mil objetos y sólo mil visibles, recorrer noventa y nueve mil comandos vacíos puede ser un desperdicio importante. La solución es compactar la salida.
+
+* Compactación: convertir una máscara en una lista
+
+Supongamos que cada objeto produce un indicador v_i igual a cero o uno. El índice que corresponde a un objeto visible dentro de una lista compacta es
+
+\[
+s_i=\sum_{j=0}^{i-1}v_j.
+\]
+
+La suma excluye el propio elemento. Si la máscara es 0,1,1,0,1, los objetos visibles tienen posiciones cero, uno y dos. La suma de todos los indicadores proporciona el número final de comandos.
+
+Hay dos familias de implementación. Una utiliza un contador atómico global. La otra calcula una suma prefija paralela, también llamada scan. La primera es más sencilla; la segunda permite preservar orden y reducir determinadas formas de contención.
+
+** Un contador atómico
+
+Cada invocación visible reserva una posición mediante atomicAdd. La operación devuelve el valor anterior del contador, que es distinto para cada reserva. El shader puede escribir en esa posición sin competir con otros objetos.
+
+#+begin_src glsl
+// Sustituye main y añade este buffer al ejemplo anterior.
+layout(std430,set=0,binding=3) buffer Counter {
+    uint drawCount;
+};
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=camera.count) return;
+    Object o=objects[i];
+    if(!visible(o.sphere)) return;
+    uint slot=atomicAdd(drawCount,1u);
+    draws[slot]=Draw(o.indexCount,1u,
+        o.firstIndex,o.vertexOffset,i);
+}
+#+end_src
+
+Este código supone que el buffer tiene capacidad para todos los objetos y que el contador empieza en cero. Si la capacidad es inferior, hay que proteger la escritura y gestionar el desbordamiento explícitamente. Limitar el número de comandos en la llamada de dibujo no evita una escritura fuera del buffer durante compute.
+
+El orden de reserva no está definido. Dos fotogramas idénticos pueden producir listas en distinto orden. Para geometría opaca sin dependencias especiales suele ser aceptable; para transparencias ordenadas por profundidad no lo es.
+
+El contador puede convertirse en un punto de serialización cuando muchos hilos intentan modificarlo. No hay que asumir que un atomicAdd global es siempre lento: las arquitecturas modernas pueden resolver determinados patrones eficientemente. Es necesario medir con diferentes proporciones de objetos visibles.
+
+** Reservas por grupo
+
+Una mejora consiste en calcular primero cuántos objetos visibles hay dentro de cada workgroup. Se realiza una sola reserva global por grupo y cada invocación visible escribe en una posición local diferente dentro del intervalo reservado.
+
+Si hay 64 invocaciones y todas son visibles, podemos pasar de 64 operaciones atómicas globales a una. Una suma prefija local determina la posición de cada elemento. Las operaciones de subgroup permiten acelerar esta fase, pero el tamaño del subgroup no debe suponerse fijo en todas las GPU.
+
+Para una implementación portable inicial podemos usar memoria compartida y un scan de grupo. Todas las invocaciones, incluidas las que quedan fuera de la escena, deben participar en las barreras del grupo; las inválidas contribuyen con cero. Retornar antes de una barrera colectiva puede producir un programa incorrecto.
+
+El orden sigue siendo indeterminado entre grupos. Si necesitamos una lista estable, podemos ejecutar tres pases: generar indicadores y sumas locales, calcular las sumas prefijas de los grupos y dispersar los elementos a sus posiciones definitivas. El coste es más memoria temporal y más sincronización, pero el resultado conserva el orden original.
+
+* Registrar el fotograma en Vulkan
+
+Con una lista compacta, el número de dibujos es desconocido cuando la CPU registra los comandos. Vulkan 1.2 incorpora vkCmdDrawIndexedIndirectCount, que permite leer ese número desde un buffer. Hay que comprobar y habilitar drawIndirectCount, además de las características de dibujo indirecto que requiere nuestro diseño.
+
+El siguiente fragmento presupone buffers, pipelines, descriptores y una cámara ya preparados. Se utiliza una sola cola capaz de ejecutar compute y gráficos, y Vulkan 1.3 con synchronization2 habilitado.
+
+#+begin_src cpp
+void dependency(VkCommandBuffer cmd,
+    VkPipelineStageFlags2 src,
+    VkAccessFlags2 writes,
+    VkPipelineStageFlags2 dst,
+    VkAccessFlags2 reads) {
+    VkMemoryBarrier2 b{
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask=src;
+    b.srcAccessMask=writes;
+    b.dstStageMask=dst;
+    b.dstAccessMask=reads;
+    VkDependencyInfo d{
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.memoryBarrierCount=1;
+    d.pMemoryBarriers=&b;
+    vkCmdPipelineBarrier2(cmd,&d);
+}
+
+// Fuera del render pass, con buffers libres de uso previo.
+vkCmdFillBuffer(cmd,countBuffer,0,4,0);
+dependency(cmd,
+    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    VK_ACCESS_2_SHADER_READ_BIT |
+    VK_ACCESS_2_SHADER_WRITE_BIT);
+
+vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,
+                  cullPipeline);
+// Bind descriptor sets y constantes de cámara.
+if(objectCount)
+    vkCmdDispatch(cmd,(objectCount+63)/64,1,1);
+
+dependency(cmd,
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    VK_ACCESS_2_SHADER_WRITE_BIT,
+    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+
+// Comenzar rendering y enlazar pipeline gráfico,
+// descriptores, vertex buffer e index buffer.
+vkCmdDrawIndexedIndirectCount(cmd,
+    commandBuffer,0,countBuffer,0,
+    capacity,sizeof(Draw));
+#+end_src
+
+La capacidad debe respetar el límite del dispositivo y el tamaño real de la asignación. El buffer de contador también necesita uso indirecto, además de almacenamiento y transferencia destino.
+
+La primera barrera garantiza que la inicialización del contador sea visible para las operaciones atómicas. La segunda garantiza que los argumentos generados por compute estén disponibles para el consumidor de comandos. Si el shader gráfico lee además una lista de objetos visibles escrita por compute, la dependencia debe incluir la etapa gráfica correspondiente y acceso de lectura de shader.
+
+No basta con registrar los comandos en el orden deseado. Las dependencias de ejecución y memoria son parte explícita del contrato de Vulkan. Tampoco es necesario bloquear la CPU entre compute y gráficos: la sincronización se expresa en el command buffer.
+
+Con varios fotogramas en vuelo debemos reservar buffers temporales independientes o garantizar que se ha completado el uso anterior antes de reutilizarlos. Una barrera entre dos pases del mismo fotograma no sustituye automáticamente la gestión de vida de recursos entre fotogramas.
+
+* Oclusión: mirar más allá del frustum
+
+El frustum culling elimina objetos fuera de la cámara, pero no los ocultos detrás de edificios. Podemos añadir una prueba de oclusión mediante una pirámide de profundidad, también llamada Hi-Z.
+
+Cada nivel de la pirámide reduce bloques de píxeles del nivel anterior. Para profundidad convencional, donde valores pequeños representan superficies próximas, almacenamos el máximo de cada bloque. Si incluso la profundidad más lejana de los oclusores es menor que la profundidad más cercana posible del objeto, éste queda oculto.
+
+Para reversed-Z se invierte la comparación y utilizamos el mínimo. Esta elección es importante: usar el extremo equivocado puede ocultar objetos que deberían verse a través de huecos.
+
+Proyectamos una caja conservadora del objeto y calculamos su rectángulo de pantalla. Seleccionamos un nivel de la pirámide donde el rectángulo cubra pocos texels y consultamos todos los texels necesarios para cubrirlo. Una única muestra central no garantiza que las esquinas estén ocultas.
+
+Los objetos que atraviesan el near plane requieren tratamiento especial. Dividir por w sin comprobar su signo puede generar rectángulos incorrectos. Una primera implementación puede aceptar estos objetos directamente.
+
+La pirámide puede construirse a partir de un pase de profundidad del fotograma actual o reutilizar la profundidad anterior. La primera opción tiene un coste adicional y una dependencia dentro del fotograma. La segunda reduce trabajo inmediato, pero introduce errores potenciales cuando la cámara o los objetos se mueven. Para evitar desapariciones, conviene invalidar historia tras cortes de cámara, ampliar límites y volver a comprobar objetos dudosos con profundidad actual.
+
+* Niveles de detalle y agrupación
+
+Una vez que la GPU decide si un objeto es visible, puede seleccionar también su nivel de detalle. Una aproximación para el radio proyectado de una esfera pequeña situada a profundidad z es
+
+\[
+r_{\rm pixels}\approx \frac{H r}{2z\tan(\theta/2)},
+\]
+
+donde H es la altura de pantalla y theta el campo de visión vertical. Es una aproximación local, no una proyección conservadora exacta de esferas cercanas o alejadas del eje óptico.
+
+Podemos utilizar umbrales de tamaño proyectado para seleccionar una malla simplificada. Una histéresis evita que un objeto oscile entre dos niveles cuando su tamaño permanece cerca del umbral. El identificador de objeto debe mantenerse estable para almacenar la elección anterior.
+
+Si muchas instancias comparten la misma malla, puede resultar mejor emitir un comando por grupo de instancias en lugar de uno por objeto. Cada grupo reserva una región de una lista de identificadores visibles. El comando usa instanceCount igual al número de supervivientes y firstInstance igual al comienzo de la región. El vertex shader consulta esa lista para recuperar el identificador real.
+
+Esta estrategia reduce comandos, pero introduce contadores por grupo y exige reservar o calcular las regiones de salida. Los grupos con distribuciones muy desiguales pueden desperdiciar capacidad. Un scan sobre los tamaños de grupo permite asignar regiones compactas.
+
+* Qué medir antes de adoptar la arquitectura
+
+Consideremos cien mil objetos con registros de 32 bytes. Leer toda la tabla implica 3.2 MB por fotograma. Escribir cien mil comandos de 20 bytes añade 2 MB. A 60 FPS, la suma teórica de esos accesos es 312 MB por segundo, sin contar transformaciones, cachés ni otros pases.
+
+Si sólo sobrevive el diez por ciento, la lista compacta contiene 200 KB de comandos. El ahorro de escritura es 1.8 MB por fotograma, pero seguimos leyendo la tabla de objetos completa. Una jerarquía espacial o una selección gruesa previa puede ser útil cuando la escena es enorme.
+
+Estas cifras son volúmenes lógicos, no mediciones de tráfico físico. Las cachés, la alineación, los patrones de acceso y la granularidad de las transacciones pueden modificar considerablemente el coste.
+
+Para experimentar, genera una cuadrícula de objetos idénticos y desplaza la cámara de manera que la proporción visible varíe entre casi cero y cien por ciento. Compara culling CPU, comandos fijos con instancias cero y compactación atómica. Mantén constantes los materiales y la geometría para aislar el efecto.
+
+Mide el tiempo CPU de preparación, el tiempo GPU de compute y el del pase gráfico por separado. Utiliza timestamps y recupera los resultados de fotogramas anteriores sin bloquear el actual. Comprueba también el número de objetos visibles mediante una lectura diferida durante depuración. Una lectura inmediata del contador antes del dibujo destruiría precisamente la independencia entre CPU y GPU que buscamos.
+
+En escenas pequeñas, el coste fijo de dispatch, barreras y preparación de buffers puede superar el ahorro. En GPU móviles, añadir pases y tráfico externo puede perjudicar una arquitectura basada en teselas. No existe un umbral universal de objetos a partir del cual la técnica sea rentable.
+
+* Conclusiones
+
+El dibujo indirecto transforma la frontera entre compute y gráficos en un contrato de datos. El shader no necesita conocer cómo se registra un command buffer: sólo debe producir argumentos válidos y un recuento coherente. El rasterizador convencional continúa funcionando como antes.
+
+La compactación, la selección de detalle y el culling jerárquico permiten ampliar gradualmente esta arquitectura. Conviene comenzar con comandos de posición fija, verificar que las pruebas conservadoras nunca eliminan objetos visibles y añadir optimizaciones únicamente después de medir.
+
+El mayor beneficio no siempre es aumentar los FPS. También puede consistir en liberar tiempo de CPU para simulación y reducir la variabilidad del coste de preparación de escenas complejas.
+
+* Fuentes primarias y material de implementación
+
+- Khronos, [[https://docs.vulkan.org/samples/latest/samples/performance/multi_draw_indirect/README.html][GPU Rendering and Multi-Draw Indirect]], ejemplo oficial de generación de comandos y culling.
+- Khronos, [[https://github.com/KhronosGroup/Vulkan-Samples/blob/main/samples/performance/multi_draw_indirect/multi_draw_indirect.cpp][Código C++ del ejemplo oficial]], implementación de referencia para estudiar recursos y registro de comandos.
+- Khronos, [[https://docs.vulkan.org/tutorial/latest/Advanced_Vulkan_Compute/07_GPU_Driven_Pipelines/04_multi_draw_indirect_mdi.html][Multi-Draw Indirect: Bridging Compute to Graphics]], tutorial oficial de compactación y recuento indirecto.
+- AMD, [[https://www.khronos.org/assets/uploads/developers/presentations/AMD_Vulkan_GPU_Driven_Rendering_-_SIGGRAPH_Asia_Tokto_Dec24.pdf][Vulkan GPU-driven Rendering]], presentación técnica de SIGGRAPH Asia 2024.
+
+Los ejemplos y derivaciones de este capítulo son propios y didácticos. No se han compilado ni ejecutado sobre hardware. Las cifras de memoria son estimaciones analíticas, no benchmarks.
