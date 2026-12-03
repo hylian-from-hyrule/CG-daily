@@ -1,0 +1,296 @@
+#+TITLE: Geometry clipmaps: cómo renderizar montañas con una cuadrícula que sigue a la cámara
+#+DATE: 2026-12-03
+#+LANGUAGE: es
+#+FILETAGS: :historia:retro:terreno:lod:opengl:
+#+SLUG: geometry-clipmaps-terreno
+
+* El problema de dibujar un continente
+
+Imaginemos un simulador de vuelo en el que podemos despegar desde una pista, atravesar una cordillera y ascender hasta observar una región de cientos de kilómetros. Cerca del suelo necesitamos distinguir pequeñas irregularidades; desde gran altura necesitamos representar una extensión enorme. Una malla uniforme con suficiente detalle para el primer caso sería un desperdicio extraordinario en el segundo.
+
+Supongamos que disponemos de un mapa de elevaciones de 100 kilómetros de lado, muestreado cada metro. Contiene aproximadamente diez mil millones de muestras. Almacenar únicamente una altura de 16 bits por muestra requeriría unos veinte gigabytes decimales. Convertirlo íntegramente en una malla con dos triángulos por celda produciría casi veinte mil millones de triángulos. Incluso si pudiéramos almacenar todos esos datos en memoria, dibujarlos cada fotograma sería una mala decisión.
+
+Durante los años noventa y principios de los dos mil se desarrollaron numerosas técnicas para reducir dinámicamente la complejidad de los terrenos. Algunas dividían triángulos individuales según el error geométrico; otras agrupaban regiones en bloques que podían dibujarse a diferentes resoluciones. La dificultad no consistía únicamente en reducir el número de triángulos, sino en hacerlo sin introducir agujeros ni cambios visibles de forma durante el movimiento.
+
+En 2004 Frank Losasso y Hugues Hoppe presentaron geometry clipmaps en SIGGRAPH. Su propuesta organizaba el terreno en cuadrículas regulares anidadas alrededor del observador. En 2005 Arul Asirvatham y Hoppe describieron una implementación que trasladaba gran parte del procesamiento a la GPU utilizando texturas de vértices. Estos dos trabajos son especialmente interesantes porque muestran el paso desde algoritmos que modificaban mallas en la CPU hacia representaciones regulares que encajan mejor con el hardware gráfico.
+
+Vamos a desarrollar una versión didáctica de esa arquitectura. No reproduciremos todos los patrones de triangulación de los artículos originales: construiremos los fundamentos matemáticos y las estructuras necesarias para experimentar con ellos.
+
+* El terreno como una señal bidimensional
+
+Un heightfield representa la altura mediante una función h(x,z). Cada par de coordenadas horizontales determina una única elevación. Podemos generar una posición tridimensional como P=(x,h(x,z),z).
+
+Esta representación tiene una limitación inmediata: no puede expresar una cueva, un puente y el suelo que hay debajo mediante la misma función. Para esos casos necesitamos geometría adicional. Sin embargo, para montañas, valles y llanuras es una representación muy compacta.
+
+Si las muestras están separadas por una distancia s, la posición de la muestra de índices i,j es
+
+\[
+P_{ij}=(is,h_{ij},js).
+\]
+
+La celda formada por cuatro muestras se divide en dos triángulos. Podemos usar siempre la misma diagonal, o elegir una orientación diferente según el patrón de malla. La elección afecta a la superficie interpolada: una celda cuyos cuatro vértices no son coplanares no representa exactamente la misma geometría con ambas diagonales.
+
+La regularidad permite evitar almacenar las coordenadas horizontales de todos los vértices. Basta conocer el origen, el espaciado y los índices de cuadrícula. Incluso podemos almacenar las alturas como una imagen de un canal y reconstruir posiciones en un vertex shader.
+
+** Una pirámide de alturas
+
+La idea de mipmapping no se limita al color. Podemos construir una secuencia de mapas de alturas en la que cada nivel tenga aproximadamente la mitad de resolución por eje. Si el espaciado del nivel cero es s, el del nivel l será
+
+\[
+s_l=2^l s.
+\]
+
+Cada nivel cubre el mismo mundo con menos muestras. La suma de los tamaños de una pirámide completa, despreciando los bordes, es
+
+\[
+N^2(1+1/4+1/16+\cdots)=4N^2/3.
+\]
+
+Por tanto, almacenar toda la pirámide añade aproximadamente un tercio al número de muestras del nivel original. Esto no resuelve por sí solo el problema de memoria: todavía necesitamos cargar únicamente una parte de los datos.
+
+Construir niveles gruesos mediante simple selección de una de cada dos muestras puede producir aliasing geométrico. Imaginemos un terreno con crestas alternas de altura positiva y negativa. Si seleccionamos siempre las muestras positivas, la montaña distante se convierte artificialmente en una meseta elevada.
+
+Un filtro de paso bajo antes de reducir resolución atenúa esas frecuencias. Podemos utilizar, por ejemplo, un filtro separable de pesos 1,2,1 dividido entre cuatro en cada eje. En el interior de la imagen, la muestra del nivel siguiente se obtiene aplicando el filtro alrededor de la posición 2i,2j. En los límites debemos definir explícitamente una política de extensión.
+
+La altura filtrada no tiene por qué coincidir con la muestra original situada en la misma coordenada. Esta diferencia es relevante para las uniones entre niveles. No basta con alinear sus coordenadas horizontales: también debemos reconciliar sus alturas.
+
+* Por qué la distancia permite reducir geometría
+
+Consideremos una cámara con campo de visión vertical F y una pantalla de H píxeles. La distancia focal en píxeles es
+
+\[
+f=\frac{H}{2\tan(F/2)}.
+\]
+
+Para una posición de cámara (X,Y,Z), con Z positivo hacia delante, la proyección vertical es y=fY/Z. Si perturbamos Y en una cantidad e manteniendo Z constante, el desplazamiento proyectado es
+
+\[
+\Delta y=\frac{fe}{Z}.
+\]
+
+A 1080 píxeles y 60 grados de campo de visión vertical, f vale aproximadamente 935 píxeles. Un error vertical de 0.5 metros situado a 100 metros produce aproximadamente 4.7 píxeles de desplazamiento. A 1000 metros produce menos de medio píxel.
+
+Esta estimación explica por qué podemos representar una montaña lejana con menos detalle. Sin embargo, el error de altura del terreno no siempre se transforma únicamente en un desplazamiento vertical de cámara. Una cámara inclinada transforma parte del error en profundidad. La derivada completa de la proyección es
+
+\[
+dy=f\frac{Z\,dY-Y\,dZ}{Z^2}.
+\]
+
+Cerca del plano de recorte, una perturbación pequeña puede producir una variación grande. Además, una silueta puede ser perceptualmente importante aunque el error medio de la superficie sea bajo. Por eso una estimación basada sólo en distancia no constituye una garantía universal de calidad.
+
+En un sistema de bloques podemos precalcular el máximo error de cada representación simplificada y seleccionar el nivel que mantenga ese error por debajo de un umbral de pantalla. Los geometry clipmaps adoptan una organización diferente: la distribución de resoluciones se relaciona principalmente con la posición del observador, lo que facilita mantener un coste predecible.
+
+* Ventanas anidadas
+
+En lugar de cargar toda la pirámide, mantenemos una ventana cuadrada de n por n muestras por nivel. La ventana fina cubre una región pequeña alrededor de la cámara; la siguiente cubre aproximadamente el doble de extensión lineal y así sucesivamente.
+
+Con n=255 y s=1 metro, el nivel fino tiene 254 metros de extensión entre sus muestras extremas. El nivel cinco tiene un espaciado de 32 metros y cubre 8128 metros. El nivel diez cubre unos 260 kilómetros.
+
+No dibujamos todas las ventanas completas. La más fina cubre el centro; las restantes dibujan regiones anulares que excluyen el interior cubierto por un nivel más detallado. De lo contrario tendríamos superficies superpuestas con distinta elevación y problemas de profundidad.
+
+Como aproximación, una cuadrícula completa contiene 2(n-1)^2 triángulos. Si retiramos un cuadrado central de aproximadamente la mitad de lado, queda alrededor de tres cuartas partes de esa cantidad. Para once niveles de tamaño 255, el presupuesto bruto ronda 1.1 millones de triángulos antes del recorte de visibilidad. El número exacto depende de los patrones de unión y de los bloques omitidos.
+
+La cantidad de alturas residentes, en cambio, es exactamente 11 por 255 al cuadrado si todas las ventanas tienen ese tamaño. Con alturas de 16 bits resulta aproximadamente 1.36 MiB. Esta cifra excluye normales, índices, datos de transición, buffers temporales y almacenamiento de origen. Aun así muestra la diferencia fundamental entre tamaño del mundo y memoria de trabajo.
+
+Podemos reducir n si el hardware no admite ese presupuesto geométrico, o aumentar el espaciado base si la cámara nunca se acerca mucho al suelo. El tamaño de ventana determina una relación entre cobertura, densidad geométrica y coste de actualización.
+
+* Una caché circular en dos dimensiones
+
+Cuando el observador se desplaza un metro no queremos volver a cargar toda la ventana fina. Si el origen avanza una columna, las demás columnas siguen representando las mismas coordenadas del mundo. Sólo necesitamos obtener las muestras de la columna que acaba de entrar.
+
+La solución consiste en asociar cada coordenada global de cuadrícula con una posición física circular. Para una ventana de tamaño n, la posición física es el resto positivo de la coordenada global módulo n. Cuando el origen cambia, no desplazamos los datos antiguos; simplemente sobrescribimos las posiciones que han quedado fuera de la ventana.
+
+Hay un detalle importante en C++: el operador de resto puede devolver un número negativo cuando el operando es negativo. Un terreno que cruza el origen del mundo necesita corregir ese comportamiento.
+
+#+begin_src cpp
+#include <cstdint>
+#include <vector>
+#include <algorithm>
+using I = std::int64_t;
+
+int wrap(I x, int n) {
+    I r = x % n;
+    return int(r < 0 ? r + n : r);
+}
+
+struct Window {
+    int n;
+    I ox=0, oz=0;
+    bool valid=false;
+    std::vector<float> data;
+
+    explicit Window(int size)
+        : n(size), data(size*size) {}
+
+    template<class Source>
+    void move(I x, I z, Source sample) {
+        for (int j=0; j<n; ++j) {
+            for (int i=0; i<n; ++i) {
+                I gx=x+i, gz=z+j;
+                bool old=valid &&
+                    gx>=ox && gx<ox+n &&
+                    gz>=oz && gz<oz+n;
+                if (!old)
+                    data[wrap(gz,n)*n+wrap(gx,n)]
+                        = sample(gx,gz);
+            }
+        }
+        ox=x; oz=z; valid=true;
+    }
+};
+#+end_src
+
+Este ejemplo comprueba todas las posiciones para facilitar la comprensión. Sólo solicita las muestras nuevas, pero sigue realizando trabajo proporcional al área de la ventana. Una versión eficiente calcula directamente las franjas que entran y recorre únicamente esas regiones.
+
+Si el desplazamiento horizontal es dx y el vertical dz, ambos menores que n en valor absoluto, la cantidad de muestras nuevas es
+
+\[
+n(|dx|+|dz|)-|dx||dz|.
+\]
+
+El último término evita contar dos veces la esquina compartida. Con n=255 y un desplazamiento diagonal de una muestra necesitamos 509 alturas nuevas en lugar de 65025. Si cualquiera de los desplazamientos alcanza n, ya no existe solapamiento en ese eje y debemos recargar la ventana completa.
+
+Los niveles gruesos se actualizan con menor frecuencia porque una muestra representa una distancia mayor. Al caminar sobre un terreno, el nivel fino puede cambiar cada pocos fotogramas mientras que los niveles distantes permanecen intactos durante segundos.
+
+** Transferencias a la GPU
+
+En OpenGL podemos representar cada ventana mediante una textura GL_R32F o GL_R16F, según la precisión necesaria. Una franja que cruza el límite circular se divide en dos regiones físicas. Una actualización diagonal puede requerir varias llamadas a glTexSubImage2D.
+
+Para una implementación sencilla podemos usar memoria de CPU como origen de las transferencias. En una versión más avanzada, un pixel unpack buffer permite preparar datos en almacenamiento que la GPU pueda consumir sin bloquear innecesariamente la CPU. Debemos evitar sobrescribir una región del buffer mientras una transferencia anterior siga utilizándola.
+
+En Vulkan el equivalente habitual consiste en escribir las muestras en un staging buffer y registrar copias de regiones con vkCmdCopyBufferToImage. Las barreras deben hacer visibles las escrituras de transferencia a las lecturas del vertex shader. Si la imagen estaba siendo utilizada por un fotograma anterior, necesitamos ordenar también esa lectura previa respecto de la escritura.
+
+No es suficiente cambiar el origen lógico en la CPU: el origen y las alturas deben pertenecer a la misma versión. Una cámara que avanza mientras la carga de datos está pendiente puede provocar que se interpreten alturas antiguas como si pertenecieran a coordenadas nuevas. Podemos conservar la ventana anterior hasta que la nueva esté disponible o usar una representación gruesa como respaldo.
+
+* Dibujar una cuadrícula sin regenerar sus vértices
+
+Una ventaja de las cuadrículas regulares es que su topología puede ser independiente de las alturas. Podemos crear una malla plana de coordenadas enteras locales y reutilizarla para diferentes bloques y niveles.
+
+El siguiente generador produce índices para una cuadrícula completa. El orden de los índices corresponde a una normal orientada hacia arriba en un sistema donde Y es vertical y las coordenadas horizontales son X y Z.
+
+#+begin_src cpp
+#include <cstdint>
+#include <vector>
+
+std::vector<uint32_t> gridIndices(unsigned n) {
+    std::vector<uint32_t> out;
+    out.reserve(6ull*(n-1)*(n-1));
+    for (unsigned z=0; z+1<n; ++z) {
+        for (unsigned x=0; x+1<n; ++x) {
+            uint32_t a=z*n+x, b=a+1;
+            uint32_t c=a+n, d=c+1;
+            out.insert(out.end(),{a,c,b,b,c,d});
+        }
+    }
+    return out;
+}
+#+end_src
+
+Para un anillo podemos omitir las celdas del hueco interior. En un motor real es preferible descomponer el anillo en bloques reutilizables, más algunas piezas de transición. Así podemos aplicar frustum culling por bloque y mantener un conjunto reducido de buffers de índices.
+
+El vertex shader recibe coordenadas locales, origen del bloque, espaciado y acceso a la textura de alturas. El ejemplo utiliza coordenadas globales de muestra dentro de un rango entero representable; para mundos muy extensos conviene pasar un origen relativo a la cámara y calcular por separado las coordenadas circulares.
+
+#+begin_src glsl
+#version 330 core
+layout(location=0) in ivec2 localGrid;
+uniform ivec2 gridOrigin;
+uniform int n;
+uniform float spacing;
+uniform sampler2D heights;
+uniform mat4 viewProjection;
+
+ivec2 wrapGrid(ivec2 p) {
+    return ((p % n)+n)%n;
+}
+
+void main() {
+    ivec2 g=gridOrigin+localGrid;
+    float h=texelFetch(heights,wrapGrid(g),0).r;
+    vec2 xz=vec2(g)*spacing;
+    gl_Position=viewProjection*vec4(xz.x,h,xz.y,1);
+}
+#+end_src
+
+El atributo entero se configura con glVertexAttribIPointer. La textura debe tener almacenamiento y parámetros compatibles con el formato elegido. texelFetch evita interpolar entre posiciones físicas de la caché que no necesariamente son vecinas en el mundo.
+
+Esta implementación requiere OpenGL 3.3 por comodidad, no pretende ser una reproducción de la API disponible en 2005. El principio histórico de recuperar alturas desde una textura de vértices es el mismo; en hardware anterior había restricciones adicionales de formatos, filtrado y rendimiento.
+
+* El problema de las costuras
+
+Consideremos una frontera entre una cuadrícula de paso s y otra de paso 2s. En la arista gruesa hay dos vértices separados por 2s. La arista fina contiene además un vértice intermedio.
+
+Si la altura del vértice intermedio no coincide con la interpolación lineal de los extremos gruesos, las dos superficies dejan un hueco. Incluso si sus coordenadas horizontales están perfectamente alineadas, las alturas pueden ser diferentes.
+
+Una solución rápida consiste en añadir faldas verticales alrededor de los bloques. Estas superficies ocultan los huecos desde muchas perspectivas, pero no garantizan continuidad geométrica. Pueden producir artefactos en siluetas, sombras y vistas desde abajo.
+
+Otra solución consiste en adaptar los índices de la frontera fina para conectar directamente con los vértices gruesos. Debemos generar patrones específicos según qué bordes necesiten unión. Si las alturas coincidentes también son distintas debido al filtrado, la adaptación topológica no basta.
+
+** Transición geométrica
+
+Definimos una función de mezcla que vale cero en el interior del nivel fino y uno en su perímetro. Para un vértice situado en la banda de transición calculamos una altura fina hf y una altura gruesa reconstruida hc. La altura final es
+
+\[
+h=(1-\alpha)h_f+\alpha h_c.
+\]
+
+Si hc representa exactamente la superficie triangulada gruesa, el vértice fino de frontera termina sobre esa superficie. Para evitar grietas numéricas todavía es conveniente usar una topología de unión compatible.
+
+La reconstrucción gruesa debe respetar la diagonal de sus triángulos. Supongamos una celda con alturas a,b,c,d en las esquinas (0,0), (1,0), (0,1), (1,1). Si usamos la diagonal entre b y c, la altura interpolada es
+
+\[
+h_c(u,v)=
+\begin{cases}
+(1-u-v)a+ub+vc,&u+v\leq1,\\
+(u+v-1)d+(1-v)b+(1-u)c,&u+v>1.
+\end{cases}
+\]
+
+La interpolación bilineal habitual de una textura no coincide necesariamente con esta superficie. Para a=b=c=0 y d=4, el centro de la celda tiene altura cero sobre la diagonal triangulada, pero altura uno con interpolación bilineal. Esta diferencia puede reintroducir una costura si usamos la reconstrucción equivocada.
+
+Podemos calcular alpha a partir de la distancia a la frontera del cuadrado. Si q es la máxima distancia absoluta a su centro en unidades de cuadrícula, R es su semiextensión y w la anchura de transición, una opción es saturar (q-R+w)/w. Una función smoothstep suaviza la derivada de la mezcla.
+
+La transición debe ser coherente cuando la ventana se desplaza. Los niveles se alinean con una retícula global y se ajustan en pasos enteros; las piezas de unión deben tener en cuenta el desplazamiento relativo de los orígenes. Centrar cada nivel de forma independiente sin resolver esa relación puede producir agujeros o solapamientos.
+
+* Normales, materiales y precisión
+
+Una normal aproximada del heightfield se obtiene mediante diferencias centrales:
+
+\[
+N=\operatorname{normalize}
+\left(-\frac{h(x+s,z)-h(x-s,z)}{2s},
+1,-\frac{h(x,z+s)-h(x,z-s)}{2s}\right).
+\]
+
+En el límite de una ventana no podemos acceder ciegamente a la muestra circular vecina: podría pertenecer al extremo opuesto del mundo representado. Necesitamos una franja adicional de muestras, una diferencia unilateral o acceso al nivel de origen.
+
+Durante una transición, mezclar normales de dos niveles es una aproximación. La normal exacta de la superficie mezclada depende también de la variación espacial de alpha. Si el cambio de altura es grande y la banda estrecha, omitir ese término puede producir una línea visible de iluminación. Podemos reconstruir normales a partir de alturas finales o ampliar la transición.
+
+Los materiales pueden utilizar una pirámide de texturas independiente. Una montaña no necesita cambiar su color abruptamente cuando cambia el nivel geométrico. Las coordenadas de material deben estar ancladas al mundo y no a la posición física de la caché circular.
+
+Para mundos de cientos de kilómetros, las posiciones float absolutas pueden perder precisión cerca del observador. Una solución es conservar coordenadas globales en enteros o dobles en la CPU y enviar a la GPU posiciones relativas a un origen cercano. El desplazamiento de ese origen no debe alterar la selección de muestras ni el patrón de triangulación.
+
+* Comparación y laboratorio
+
+GeoMipMapping, descrito por Willem de Boer en 2000, divide el terreno en bloques con distintas resoluciones geométricas. Esta organización facilita elegir detalle según características locales y reutilizar índices. Los clipmaps, en cambio, ofrecen una distribución regular de trabajo alrededor de la cámara. Un terreno muy plano puede resultar innecesariamente denso con clipmaps; un terreno muy abrupto puede necesitar más detalle que el asignado por distancia.
+
+Los árboles espaciales adaptativos son útiles cuando queremos concentrar triángulos en regiones complejas o gestionar zonas dispersas. A cambio, requieren mantener decisiones de refinamiento y uniones entre bloques. Ninguna de estas arquitecturas elimina la necesidad de gestionar datos residentes y transferencias.
+
+Para experimentar, genera un terreno procedural con varias frecuencias sinusoidales y construye una pirámide filtrada. Empieza con tres ventanas de 63 muestras. Dibuja cada nivel con un color distinto para observar los anillos. Después añade una transición de ocho celdas y compara el resultado con una versión sin mezcla.
+
+Registra muestras nuevas por fotograma, triángulos enviados y tiempo de GPU. Desplaza la cámara lentamente, realiza un salto de posición y asciende verticalmente. El último caso muestra una limitación de una selección basada sólo en posición horizontal: quizá convenga desactivar niveles demasiado finos cuando la cámara está muy alta.
+
+Finalmente, compara el terreno renderizado con una malla de referencia de alta resolución en capturas idénticas. Mide diferencias de profundidad y silueta, no únicamente diferencias de color. Una iluminación suave puede ocultar un error geométrico que aparecerá claramente cuando la luz cambie de dirección.
+
+* Conclusiones
+
+Los geometry clipmaps convierten un problema de simplificación geométrica dinámica en uno de gestión de señales multirresolución y cachés. Su aportación más útil es separar el tamaño del mundo del conjunto de datos que debe estar residente y dibujarse en cada fotograma.
+
+La técnica sigue siendo una excelente base para aprender streaming de terrenos, actualización incremental, reconstrucción geométrica y sincronización de recursos. Sus límites son igualmente instructivos: la continuidad requiere atender a la topología y a la interpolación, y una representación regular no siempre distribuye el detalle de forma óptima.
+
+* Referencias primarias
+
+- Frank Losasso y Hugues Hoppe, [[https://hhoppe.com/geomclipmap.pdf][Geometry Clipmaps: Terrain Rendering Using Nested Regular Grids]], ACM Transactions on Graphics, SIGGRAPH 2004, DOI 10.1145/1015706.1015799.
+- Arul Asirvatham y Hugues Hoppe, [[https://developer.nvidia.com/gpugems/gpugems2/part-i-geometric-complexity/chapter-2-terrain-rendering-using-gpu-based-geometry][Terrain Rendering Using GPU-Based Geometry Clipmaps]], GPU Gems 2, capítulo 2, 2005.
+- Willem H. de Boer, [[https://flipcode.com/archives/Fast_Terrain_Rendering_Using_Geometrical_MipMapping.shtml][Fast Terrain Rendering Using Geometrical MipMapping]], documento técnico original, octubre de 2000.
+
+Los ejemplos son propios y didácticos; no se han compilado ni medido en hardware. Las cifras de memoria y geometría son estimaciones derivadas de los parámetros indicados.
