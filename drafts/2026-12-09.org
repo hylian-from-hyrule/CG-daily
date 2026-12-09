@@ -1,0 +1,261 @@
+#+TITLE: Signed Distance Fields: de la geometría implícita al ray tracing por software de Lumen
+#+DATE: <2026-12-09 Wed>
+#+LANGUAGE: es
+#+FILETAGS: :moderno:gpu:sdf:lumen:raytracing:
+#+SLUG: signed-distance-fields-lumen
+
+* Una escena sin triángulos durante el trazado
+
+Imaginemos una habitación iluminada por una ventana. La cámara observa una mesa, pero la pared situada detrás de ella recibe luz que ha rebotado en el suelo. Para calcular esa contribución necesitamos conocer superficies que no aparecen necesariamente en la imagen. El rasterizador convencional nos proporciona una excelente respuesta a la pregunta de qué objeto vemos directamente, pero no resuelve por sí solo la visibilidad desde un punto arbitrario del mundo.
+
+Una solución consiste en construir una jerarquía espacial de triángulos y recorrerla para cada rayo secundario. Es la estrategia habitual de las interfaces modernas de ray tracing. Sin embargo, existe otra representación que cambia por completo la naturaleza de la consulta: en lugar de preguntar qué triángulo intersecta un rayo, preguntamos cuánto espacio vacío tenemos alrededor de una posición.
+
+Los campos de distancia con signo, conocidos como SDF por sus siglas inglesas, permiten formular esa segunda pregunta. La idea es especialmente interesante porque conecta un algoritmo publicado en los años noventa con problemas actuales de iluminación global. Unreal Engine 5 utiliza campos de distancia como una de las representaciones disponibles para Lumen, su sistema de iluminación indirecta y reflejos dinámicos.
+
+En este artículo construiremos un trazador elemental, analizaremos qué sucede al almacenar distancias en texturas tridimensionales y veremos cómo separar la geometría de la información necesaria para iluminar una superficie. El objetivo no es reproducir el código interno de Unreal, sino entender las decisiones que hacen viable esta familia de técnicas en una GPU convencional.
+
+* La distancia como representación geométrica
+
+Consideremos un sólido cerrado A, cuya frontera es S. Definimos una función escalar d que recibe un punto tridimensional p y devuelve la distancia euclídea a S, con signo negativo si p está dentro del sólido y positivo si está fuera.
+
+Para una esfera centrada en c y de radio r, la expresión es particularmente sencilla:
+
+\[
+d(p)=\|p-c\|-r.
+\]
+
+Si el radio vale dos metros y estamos a cinco metros del centro, la distancia es tres. Si estamos a un metro del centro, la distancia es menos uno. La superficie queda definida implícitamente por todos los puntos donde la función vale cero.
+
+Esto es diferente de almacenar una lista de vértices. No necesitamos conocer una parametrización de la superficie ni saber a qué cara pertenece el punto más cercano. La función describe simultáneamente el interior, el exterior y la frontera.
+
+Una propiedad fundamental de la distancia exacta es que no puede variar más deprisa que la posición desde la que se evalúa. Si desplazamos el punto de consulta diez centímetros, la distancia no puede cambiar más de diez centímetros. Matemáticamente, la función satisface una condición de Lipschitz con constante uno:
+
+\[
+|d(p)-d(q)|\leq\|p-q\|.
+\]
+
+Esta propiedad es consecuencia de la desigualdad triangular. Si s es el punto de la superficie más cercano a q, podemos llegar desde p hasta s pasando por q. El camino directo nunca será más largo que ese recorrido. Intercambiando p y q obtenemos la cota en ambos sentidos.
+
+No todas las funciones implícitas poseen esta propiedad. Por ejemplo, elevar al cuadrado la longitud respecto al centro y restar el radio al cuadrado conserva la frontera de una esfera, pero cambia las magnitudes de la función. Utilizar ese resultado directamente como distancia puede provocar que un algoritmo salte por encima de la superficie.
+
+* Sphere tracing: avanzar sin atravesar
+
+John C. Hart formalizó en 1996 un método de trazado basado en cotas geométricas de distancia. La idea se puede entender dibujando mentalmente una esfera alrededor de la posición actual del rayo. Si conocemos la distancia a la superficie más próxima, sabemos que el interior de esa esfera está libre de fronteras.
+
+Sea un rayo parametrizado mediante una dirección unitaria v:
+
+\[
+p(t)=o+tv.
+\]
+
+En el exterior del sólido, podemos avanzar una longitud igual a la distancia evaluada en p(t). El siguiente parámetro será:
+
+\[
+t_{i+1}=t_i+d(p(t_i)).
+\]
+
+El segmento recorrido permanece dentro de una región sin superficies. Por tanto, en aritmética exacta y con una distancia correcta, el paso no puede atravesar la primera frontera.
+
+Supongamos que comenzamos en el origen y lanzamos un rayo sobre el eje X positivo hacia una esfera de radio uno centrada en (5,0,0). La primera consulta devuelve cuatro metros. Un único avance nos sitúa en la superficie. Si desplazamos el centro a (5,0.8,0), la primera distancia será aproximadamente 4.064 metros, mientras que la intersección real se encuentra a 4.4 metros. Ahora necesitamos varias evaluaciones, pero seguimos aprovechando el espacio vacío.
+
+Un muestreo uniforme de un centímetro necesitaría centenares de consultas en ese mismo ejemplo. La diferencia no está en la precisión de cada evaluación, sino en que el tamaño del paso se adapta a la geometría.
+
+Cerca de una superficie tangente al rayo, la convergencia puede ser lenta. El campo indica que estamos cerca de algo, pero no necesariamente que ese algo esté delante. En producción hay que limitar las iteraciones y distinguir una salida por agotamiento del presupuesto de una ausencia de intersección demostrada.
+
+* Un primer trazador en C++
+
+El siguiente código utiliza GLM para evitar distraernos con la implementación de vectores. La escena contiene una esfera y un suelo horizontal. La unión se representa mediante el mínimo de ambas funciones. Fuera de los sólidos esta operación proporciona la distancia al conjunto; en regiones interiores solapadas no debemos asumir que conserva la distancia exacta a la frontera de la unión.
+
+#+begin_src cpp
+#include <glm/glm.hpp>
+#include <algorithm>
+#include <cmath>
+
+using glm::vec3;
+
+float scene(vec3 p) {
+    float sphere = glm::length(p - vec3(0, 1, 0)) - 1.f;
+    float ground = p.y;
+    return std::min(sphere, ground);
+}
+
+enum class Status { Hit, Miss, Budget };
+
+struct Trace {
+    Status status;
+    float t;
+    int steps;
+};
+
+Trace trace(vec3 o, vec3 v, float farT) {
+    v = glm::normalize(v);
+    float t = 0.f;
+    constexpr float eps = 0.001f;
+
+    for (int i = 0; i < 128; ++i) {
+        float d = scene(o + t * v);
+        if (d <= eps)
+            return {Status::Hit, t, i + 1};
+        if (d > farT - t)
+            return {Status::Miss, farT, i + 1};
+        t += d;
+    }
+    return {Status::Budget, t, 128};
+}
+#+end_src
+
+Este ejemplo presupone una dirección no nula y un origen exterior. Un valor negativo inicial se considera contacto inmediato; no implementa la búsqueda de una salida desde el interior. El umbral de un milímetro es una elección didáctica, no una constante universal.
+
+Podemos usar la misma función para lanzar un rayo desde la cámara, comprobar la visibilidad de una luz puntual o buscar la primera superficie en la dirección de un reflejo. Solo cambian el origen, la dirección y el alcance máximo.
+
+Es importante que el resultado incluya el número de pasos. Una imagen coloreada según esa magnitud resulta mucho más útil para estudiar el rendimiento que una imagen final iluminada. Permite descubrir regiones donde el trazador pasa demasiado tiempo cerca de superficies que nunca llega a intersectar.
+
+* Transformaciones y cotas conservadoras
+
+Una ventaja de los campos analíticos es que podemos transformar las coordenadas antes de evaluarlos. Para trasladar un objeto restamos su posición. Para rotarlo aplicamos la rotación inversa. Ambas operaciones preservan las distancias.
+
+La escala uniforme requiere algo más de cuidado. Si un objeto se amplía por un factor positivo s, la distancia en coordenadas mundiales es:
+
+\[
+d_w(p)=s\,d_l(p/s).
+\]
+
+Olvidar el factor exterior produce un campo que describe correctamente la frontera, pero cuyos valores ya no representan distancias mundiales.
+
+Con una escala no uniforme no existe un único factor que restaure todas las distancias. Podemos, sin embargo, obtener una cota conservadora multiplicando la distancia local exterior por la menor escala absoluta. En una transformación lineal general, el equivalente es el menor valor singular de la matriz.
+
+Por ejemplo, si una esfera se escala por dos en X y por medio en Y, se convierte en un elipsoide. Multiplicar la distancia local por dos sería peligroso en la dirección comprimida. Multiplicarla por medio evita ese problema a costa de pasos demasiado pequeños en otras direcciones.
+
+La misma idea se aplica a una función implícita F cuya constante de Lipschitz conocida es L. Fuera de la superficie, F/L es una cota inferior de la distancia cuando F es positiva y se anula en la frontera. Esta formulación permite extender el algoritmo más allá de los SDF exactos.
+
+En un motor es preferible distinguir explícitamente entre una distancia exacta, una estimación y una cota segura. Las tres pueden compartir el mismo tipo float en el código, pero no ofrecen las mismas garantías geométricas.
+
+* De una malla arbitraria a una textura tridimensional
+
+Las escenas comerciales no están compuestas únicamente por esferas y cajas. Un artista modela muebles, edificios y rocas utilizando triángulos. Para aplicar técnicas de distancia a estos objetos necesitamos convertir la malla a una representación volumétrica.
+
+Una estrategia básica consiste en delimitar el objeto mediante una caja y dividirla en una cuadrícula regular. En cada muestra calculamos la menor distancia a cualquier triángulo. Después determinamos el signo mediante una prueba de interior y exterior.
+
+La distancia al triángulo se obtiene proyectando el punto sobre su plano y comprobando si la proyección pertenece al interior de la cara. Si no pertenece, buscamos el punto más próximo en los segmentos que forman sus aristas. Una jerarquía de cajas permite descartar grupos de triángulos durante este proceso.
+
+El signo es más delicado. Para una malla cerrada y bien formada podemos contar intersecciones de un rayo con la superficie, aplicando reglas consistentes para aristas y vértices. Un número impar indica interior. Otra posibilidad es utilizar números de enrollamiento. Las mallas abiertas, autointersectadas o con orientación inconsistente requieren convenciones adicionales.
+
+El cálculo puede realizarse durante la importación de recursos. Una vez generado el volumen, no necesitamos recorrer todos los triángulos del modelo en cada consulta de distancia. Basta con transformar la posición al espacio local y acceder a la textura correspondiente.
+
+El coste se traslada desde la ejecución del trazador a la preparación y almacenamiento de los recursos. Esta decisión resulta atractiva cuando una malla permanece rígida durante muchos fotogramas, pero menos conveniente cuando sus vértices cambian continuamente por animación.
+
+* El problema de la resolución
+
+Una textura tridimensional de 64 muestras por eje contiene 262144 valores. Si cada valor ocupa dos bytes, consume medio MiB sin contar alineamientos ni niveles adicionales. A 128 muestras por eje ocupa cuatro MiB. Duplicar la resolución lineal multiplica por ocho el almacenamiento.
+
+La dificultad no es solamente la memoria. Una pared de dos centímetros representada por un volumen con celdas de diez centímetros puede desaparecer durante el muestreo. Dos superficies próximas pueden fusionarse, y una esquina perfectamente recta puede redondearse.
+
+El filtrado trilineal interpola ocho valores vecinos. Produce un campo continuo, pero no garantiza que el resultado sea una distancia conservadora. Incluso con muestras exactas, la interpolación puede sobreestimar la distancia a la frontera.
+
+Podemos derivar una cota sencilla. Si las ocho muestras tienen posiciones q_j y pesos w_j positivos que suman uno, la propiedad de Lipschitz implica:
+
+\[
+d(p)\geq\sum_j w_j d(q_j)-\sum_j w_j\|p-q_j\|.
+\]
+
+El segundo término nunca supera la diagonal de una celda. Restar esa diagonal a la distancia interpolada produce una cota inferior conservadora, suponiendo muestras exactas. Si existe error de cuantización, debemos restar también una cota de ese error.
+
+El inconveniente es que cerca de la superficie el resultado puede ser cero o negativo aunque todavía no hayamos llegado a ella. Un trazador que emplee esa cota debe aceptar una zona de incertidumbre o recurrir a una representación más precisa. Forzar un avance mínimo arbitrario elimina la garantía de no atravesar geometría.
+
+Esta observación explica por qué una representación volumétrica es excelente para aproximar visibilidad difusa, pero no necesariamente para producir una intersección precisa en un espejo.
+
+* Muestreo en GPU mediante GLSL
+
+En OpenGL moderno podemos almacenar el campo en una textura GL_TEXTURE_3D con formato GL_R16F. El filtrado lineal y las coordenadas normalizadas simplifican la consulta. Supongamos que las muestras se sitúan en los centros de los texels y que la caja se extiende desde bmin hasta bmax.
+
+#+begin_src glsl
+#version 450
+layout(binding=0) uniform sampler3D field;
+
+uniform vec3 bmin;
+uniform vec3 bmax;
+uniform float quantError;
+
+float conservativeDistance(vec3 p) {
+    vec3 uvw = (p - bmin) / (bmax - bmin);
+    vec3 cell = (bmax - bmin) /
+                vec3(textureSize(field, 0));
+    float d = textureLod(field, uvw, 0.0).r;
+    return d - length(cell) - quantError;
+}
+#+end_src
+
+La función presupone que p está dentro de la caja y que los valores almacenados se expresan en las mismas unidades espaciales que sus límites. No debe utilizarse fuera del volumen confiando en el modo de repetición de la textura. El trazador tiene que calcular primero el intervalo de intersección del rayo con la caja.
+
+En Vulkan el concepto es equivalente: una imagen de tipo VK_IMAGE_TYPE_3D, una vista tridimensional y un descriptor de imagen muestreada. Debemos comprobar las características de formato necesarias para filtrado lineal y establecer las transiciones de layout y dependencias apropiadas antes de leer el recurso.
+
+Un detalle importante es que los mipmaps convencionales promedian muestras. Ese promedio no es automáticamente una cota de distancia. Para construir niveles destinados a saltar regiones vacías necesitamos un procedimiento de reducción que incorpore el tamaño espacial de cada región y los errores acumulados.
+
+* De los objetos individuales al campo global
+
+Imaginemos ahora una calle con miles de instancias. Cada objeto dispone de su campo local, pero consultar todos los campos en cada paso sería prohibitivo. Una estructura de aceleración espacial puede seleccionar objetos cercanos, aunque todavía necesitamos realizar múltiples transformaciones y accesos a texturas.
+
+Otra opción es construir un campo de distancia global que combine las contribuciones de muchos objetos. Conceptualmente, para puntos exteriores podemos tomar el mínimo de las distancias a los sólidos. La consulta del trazador se reduce entonces a acceder a una representación común.
+
+No resulta razonable cubrir un mundo abierto completo con una cuadrícula uniforme de alta resolución. Podemos organizar varios volúmenes centrados alrededor de la cámara, con tamaños de celda crecientes. Los niveles próximos ofrecen más detalle; los lejanos cubren una región mayor.
+
+Cuando la cámara se desplaza, actualizamos las zonas que entran en la cobertura y conservamos las regiones que siguen siendo válidas. Cuando un objeto se mueve, invalidamos la región que ocupaba anteriormente y la nueva. La eliminación de una contribución requiere recomponer las distancias afectadas: una operación de mínimo por sí sola no permite recuperar el valor anterior.
+
+Esta arquitectura recuerda a los geometry clipmaps, pero aquí la cuadrícula no almacena alturas de terreno para generar triángulos, sino información volumétrica para consultas espaciales.
+
+La ventaja principal es que el coste de cada consulta global no crece directamente con el número de objetos superpuestos. El coste de mantener el campo sí depende de la escena, de los movimientos y de las regiones que necesitan recomposición. Separar ambos costes es esencial al evaluar el rendimiento.
+
+* Visibilidad no significa iluminación
+
+Encontrar una superficie no basta para calcular la luz que llega desde ella. Un campo de distancia contiene geometría aproximada, pero normalmente no contiene color, rugosidad, emisión ni radiancia.
+
+La ecuación de renderizado separa estas responsabilidades. Para una superficie difusa ideal, la contribución indirecta se puede escribir como:
+
+\[
+L_o(x)=\frac{\rho(x)}{\pi}
+\int_{\Omega^+} L_i(x,\omega)
+(n\cdot\omega)\,d\omega.
+\]
+
+La reflectancia difusa es rho, la normal es n y la integral recorre el hemisferio superior. Un trazador de distancias ayuda a localizar la superficie desde la que procede la radiancia incidente. Todavía necesitamos saber qué radiancia devuelve esa superficie.
+
+Con muestreo de direcciones proporcional al coseno, el estimador de Monte Carlo se simplifica a la reflectancia multiplicada por el promedio de las radiancias incidentes. La densidad de probabilidad cancela el factor angular y pi. Esto permite obtener una primera implementación con pocos rayos por punto, aunque la varianza será considerable.
+
+Podemos reutilizar información espacial y temporal, o mantener una caché de iluminación para evitar resolver recursivamente todos los rebotes cada fotograma. La geometría aproximada y la caché de radiancia tienen errores diferentes: una puede localizar mal una pared mientras que la otra puede conservar iluminación obsoleta. Conviene visualizarlas por separado.
+
+* Cómo encaja Lumen
+
+La documentación de Epic describe una arquitectura híbrida. Lumen comienza con consultas en espacio de pantalla y utiliza representaciones alternativas para cubrir información ausente de la imagen. En su modalidad de software puede consultar campos de distancia de mallas y un campo global combinado. También dispone de una modalidad de hardware que trabaja con geometría triangular.
+
+La Surface Cache representa otra pieza del sistema. En lugar de deducir las propiedades de material a partir de un valor de distancia, captura información de las superficies desde varias orientaciones. Esa representación facilita recuperar información de iluminación en posiciones alcanzadas por los rayos.
+
+Es útil pensar en tres preguntas independientes: qué vemos directamente, qué encuentra un rayo secundario y qué información luminosa corresponde al lugar encontrado. La primera puede resolverse mediante rasterización, la segunda mediante campos o triángulos y la tercera mediante una caché de superficies.
+
+El ejemplo de sphere tracing de este artículo explica el principio geométrico, pero no debe confundirse con una descripción exacta de los shaders internos de Lumen. Un sistema de producción incorpora estructuras espaciales, políticas de actualización, filtros y aproximaciones adicionales.
+
+* Un experimento para medir el rendimiento
+
+Para comprobar estas ideas podemos construir una aplicación pequeña que renderice un campo analítico en un compute shader. Cada invocación genera un rayo a partir de las coordenadas del píxel y escribe su resultado en una imagen de salida. Después mostramos esa imagen mediante un triángulo de pantalla completa.
+
+La primera versión utilizará una esfera y un plano. La segunda sustituirá la esfera por una textura generada en CPU. La tercera incorporará varios objetos y comparará la consulta individual con un volumen combinado.
+
+En lugar de medir únicamente los fotogramas por segundo, registraremos el tiempo GPU del dispatch mediante consultas de timestamp. También guardaremos el número de iteraciones por píxel y contaremos los rayos que agotan su presupuesto.
+
+Una comparación justa mantendrá constantes la resolución de salida, la cámara, el alcance máximo y el criterio de contacto. Si una versión parece más rápida porque pierde objetos delgados, no hemos demostrado una mejora equivalente de rendimiento: hemos cambiado la calidad de la solución.
+
+Conviene probar una cámara que mira casi paralela al suelo. Los rayos permanecen cerca del plano durante distancias largas y el número de pasos aumenta. Después podemos comparar el resultado con una intersección analítica del plano, que requiere una sola división. No todas las primitivas se benefician de un trazador genérico.
+
+* Limitaciones y conclusiones
+
+Los campos de distancia intercambian precisión geométrica y memoria por consultas relativamente sencillas. Los triángulos pequeños, las deformaciones y los reflejos especulares exigentes favorecen otras representaciones. La iluminación difusa tolera mejor ciertas aproximaciones porque integra información sobre numerosas direcciones.
+
+El hardware de ray tracing no es un requisito matemático para lanzar rayos. Una GPU programable puede hacerlo mediante operaciones aritméticas y lecturas de memoria. El desafío consiste en elegir una representación que mantenga el coste dentro del presupuesto del fotograma.
+
+La lección más general es que no existe una única descripción óptima de una escena. Podemos conservar los triángulos para la imagen principal, los campos de distancia para visibilidad aproximada y una caché independiente para la iluminación. Cada representación responde a una pregunta distinta. Su combinación, y no la sustitución absoluta de una por otra, explica buena parte del diseño de los motores gráficos contemporáneos.
+
+* Referencias primarias
+
+- John C. Hart (1996), Sphere tracing: A geometric method for the antialiased ray tracing of implicit surfaces. The Visual Computer 12, 527–545. [[https://doi.org/10.1007/s003710050084][Artículo publicado]].
+- Epic Games, [[https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine][Lumen Technical Details]], documentación de Unreal Engine 5.9.
+- Epic Games, [[https://dev.epicgames.com/documentation/unreal-engine/lumen-performance-guide-for-unreal-engine][Lumen Performance Guide]], recomendaciones de rendimiento.
+- Epic Games, [[https://dev.epicgames.com/documentation/unreal-engine/rendering-settings-in-the-unreal-engine-project-settings][Rendering Settings]], opciones de generación de campos de distancia.
