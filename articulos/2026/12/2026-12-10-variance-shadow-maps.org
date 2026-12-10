@@ -1,0 +1,350 @@
+#+TITLE: Variance Shadow Maps: cómo utilizar la estadística para filtrar sombras en tiempo real
+#+DATE: <2026-12-10 Thu>
+#+LANGUAGE: es
+#+FILETAGS: :historia:retro:sombras:gpu:estadistica:
+#+OPTIONS: toc:2
+
+* Una sombra que se resiste a ser filtrada
+
+Imagina una habitación iluminada por el sol, una ventana con barrotes y una mesa situada a cierta distancia. Si implementamos las sombras mediante un mapa de profundidad, las siluetas de los barrotes probablemente aparecerán dentadas sobre la mesa. Podríamos aumentar la resolución del mapa, pero eso no garantiza que desaparezcan los problemas cuando la cámara se acerca. También podríamos tomar muchas muestras de la textura de profundidad. Esta segunda solución funciona, aunque su coste crece con el tamaño del filtro.
+
+En 2006, William Donnelly y Andrew Lauritzen propusieron almacenar dos momentos estadísticos de la profundidad en vez de guardar únicamente la profundidad de las superficies observadas desde la luz. Con ellos resulta posible aprovechar operaciones de filtrado convencionales de las GPU y obtener una estimación de la visibilidad. El algoritmo recibió el nombre de Variance Shadow Maps, o VSM.
+
+¿Qué tiene que ver la varianza, una cantidad que normalmente encontramos en un curso de probabilidad, con la sombra de una silla? La respuesta revela una propiedad importante del renderizado: a menudo no necesitamos conservar toda la información de una escena, sino encontrar una representación compacta que permita responder aproximadamente a una consulta costosa.
+
+En aquellos años la transición desde los aceleradores de funciones fijas hacia las GPU programables permitió experimentar con formatos de textura de coma flotante y cálculos por fragmento relativamente sofisticados. Los motores empezaron a tratar las texturas no solo como imágenes de materiales, sino como estructuras de datos sobre las que ejecutar operaciones matemáticas. VSM constituye un ejemplo especialmente elegante de este cambio de perspectiva.
+
+* El problema original: comparar antes de interpolar
+
+El shadow mapping convencional utiliza dos proyecciones de la escena. La primera corresponde a la posición de la fuente de luz; la segunda, a la cámara que observa el mundo. En la primera pasada guardamos la profundidad de la superficie más cercana a la luz para cada posición de una textura. Durante la segunda proyectamos cada fragmento sobre dicha textura y comparamos su profundidad con el valor almacenado.
+
+Para simplificar, utilizaremos una profundidad lineal normalizada entre cero y uno, creciente al alejarnos de la luz. Denotaremos por \(z\) la profundidad almacenada y por \(t\) la profundidad del fragmento receptor. La visibilidad ideal para una muestra es:
+
+\[
+V(z,t)=
+\begin{cases}
+1 & z\geq t,\\
+0 & z<t.
+\end{cases}
+\]
+
+En una implementación real se aplica algún sesgo para reducir los errores de comparación entre superficies que deberían coincidir. Por ahora lo omitimos para entender el filtro.
+
+Supongamos que la proyección del fragmento cae entre dos texels y que sus profundidades son 0,2 y 0,8. Si la profundidad del receptor es 0,6, una muestra está en sombra y la otra iluminada. Con pesos iguales queremos obtener una visibilidad de 0,5.
+
+¿Qué ocurre si dejamos que la GPU interpole las profundidades? Obtenemos 0,5. Al comparar ese resultado con 0,6, concluimos que el fragmento está totalmente en sombra. Hemos perdido la información que necesitábamos. La comparación es una operación no lineal y no podemos intercambiar el orden de las operaciones:
+
+\[
+V(E[Z],t)\ne E[V(Z,t)].
+\]
+
+No se trata de que el filtrado bilineal sea impreciso: está realizando exactamente la operación solicitada sobre una representación que no admite esa operación.
+
+** Percentage-Closer Filtering
+
+La solución clásica, conocida como Percentage-Closer Filtering o PCF, compara primero cada profundidad y después combina los resultados. Para un conjunto de muestras con pesos normalizados \(w_i\):
+
+\[
+V_{\mathrm{PCF}}(t)=\sum_{i=1}^{n}w_i V(z_i,t).
+\]
+
+Las GPU modernas disponen de samplers de comparación que permiten efectuar varias comparaciones y combinar sus resultados en una operación de muestreo. Sin embargo, para cubrir regiones grandes seguimos necesitando múltiples muestras, y el coste depende de cómo construyamos el filtro.
+
+Una ventana uniforme de nueve por nueve texels contiene 81 posiciones. Aunque el hardware y los patrones de muestreo permiten reducir el número efectivo de instrucciones, consultar una región extensa para cada fragmento puede ser caro. Además, PCF no permite construir una cadena de mipmaps convencional promediando directamente las profundidades y esperar que la comparación posterior conserve el significado original.
+
+El atractivo de VSM consiste precisamente en desplazar parte de este trabajo fuera de la pasada de iluminación. Para conseguirlo hace falta cambiar la información que guarda el mapa.
+
+* Dos momentos en lugar de una profundidad
+
+Consideremos que las profundidades dentro de la región del filtro constituyen una variable aleatoria \(Z\). Esta interpretación no implica introducir aleatoriedad en la escena. Basta imaginar que escogemos un texel según los pesos del filtro y observamos su profundidad.
+
+El primer momento de esa distribución es la media:
+
+\[
+m_1=E[Z]=\sum_i w_i z_i.
+\]
+
+El segundo momento respecto al origen es:
+
+\[
+m_2=E[Z^2]=\sum_i w_i z_i^2.
+\]
+
+A partir de ambos podemos recuperar la varianza. Desarrollando el cuadrado de la diferencia respecto a la media obtenemos:
+
+\[
+\begin{aligned}
+\sigma^2 &= E[(Z-m_1)^2]\\
+&=E[Z^2-2m_1 Z+m_1^2]\\
+&=m_2-m_1^2.
+\end{aligned}
+\]
+
+La propiedad interesante es que los dos momentos se combinan linealmente. Podemos almacenar en los canales rojo y verde de una textura los valores \(z\) y \(z^2\), respectivamente. Si aplicamos un filtro bilineal, el hardware obtiene directamente una combinación de momentos válida para los pesos correspondientes.
+
+También podemos generar mipmaps, realizar un desenfoque gaussiano o combinar regiones mediante una tabla de áreas acumuladas. No debemos almacenar la varianza directamente: la varianza de una mezcla de distribuciones no es simplemente la media de sus varianzas. En particular, dos superficies perfectamente planas, cada una con varianza cero, pueden producir una varianza considerable cuando se observan juntas.
+
+Este detalle tiene una implicación arquitectónica: los datos intermedios deben conservar los momentos sin convertirlos a una estimación de visibilidad. Solo cuando conocemos la profundidad del receptor podemos responder a la consulta. Una misma textura filtrada sirve para todos los fragmentos que se proyecten sobre ella, aunque estén situados a profundidades diferentes.
+
+* De la varianza a la visibilidad
+
+Nos gustaría calcular la probabilidad \(P(Z\geq t)\). Conocer únicamente la media y la varianza no basta para determinarla de forma exacta: distribuciones muy diferentes pueden compartir los dos primeros momentos.
+
+Podemos, sin embargo, obtener una cota superior mediante la desigualdad unilateral de Chebyshev, también conocida como desigualdad de Cantelli. Para una profundidad de consulta mayor que la media, definimos \(a=t-m_1>0\). Entonces:
+
+\[
+P(Z\geq t)\leq\frac{\sigma^2}{\sigma^2+a^2}.
+\]
+
+Para entender de dónde procede, definimos \(X=Z-m_1\), que tiene esperanza cero. Para cualquier constante \(b\geq0\), si \(X\geq a\), también se cumple \((X+b)^2\geq(a+b)^2\). Aplicando la desigualdad de Markov a la variable no negativa \((X+b)^2\):
+
+\[
+P(X\geq a)\leq
+\frac{E[(X+b)^2]}{(a+b)^2}
+=\frac{\sigma^2+b^2}{(a+b)^2}.
+\]
+
+Minimizamos la expresión respecto a \(b\). Su derivada es:
+
+\[
+\frac{2(ab-\sigma^2)}{(a+b)^3}.
+\]
+
+El mínimo se alcanza en \(b=\sigma^2/a\). Sustituyendo recuperamos la cota anterior. Si la varianza es exactamente cero, la distribución es constante y el caso se resuelve mediante una comparación.
+
+En VSM utilizamos esa cota como aproximación de la fracción iluminada:
+
+\[
+\widehat V(t)=
+\begin{cases}
+1 & t\leq m_1,\\
+\frac{\sigma^2}{\sigma^2+(t-m_1)^2} & t>m_1.
+\end{cases}
+\]
+
+Es una evaluación económica: una resta, un cuadrado, otra suma y una división, además de la recuperación de la varianza. Lo importante no es que la fórmula reproduzca cualquier distribución, sino que podemos evaluar una consulta sobre una región previamente filtrada con pocas operaciones.
+
+** Un ejemplo numérico
+
+Volvamos a las profundidades 0,2 y 0,8 con pesos iguales. La media vale 0,5 y el segundo momento vale 0,34. La varianza es, por tanto, 0,09.
+
+Para un receptor en 0,6, la distancia respecto a la media es 0,1. La cota devuelve 0,09 dividido entre 0,10, es decir, 0,9. La visibilidad exacta era 0,5. En cambio, para un receptor situado exactamente en 0,8 obtenemos 0,5 y la cota coincide con la respuesta exacta.
+
+Si el receptor se encuentra en 0,9, ninguna de las dos muestras debería iluminarlo. Sin embargo, la aproximación devuelve 0,36. Aquí aparece uno de los defectos más característicos de la técnica: una zona que debería estar oscura puede recibir una cantidad apreciable de luz.
+
+No conviene confundir la garantía matemática de la desigualdad con una garantía visual. La cota es correcta como límite superior, pero utilizarla como valor estimado introduce un error deliberado. Entender esta diferencia permite elegir mejor las escenas y las configuraciones en las que resulta apropiada la técnica.
+
+* Implementación de referencia en C++
+
+Antes de escribir shaders, es útil construir una versión pequeña que pueda utilizarse en pruebas unitarias. El siguiente código compara la aproximación con una consulta PCF exacta sobre una colección de profundidades con pesos uniformes. Utiliza double para reducir el efecto de la precisión numérica durante los experimentos.
+
+#+begin_src cpp
+#include <algorithm>
+#include <cassert>
+#include <span>
+
+struct Moments {
+    double mean = 0.0;
+    double second = 0.0;
+};
+
+Moments computeMoments(std::span<const double> depths) {
+    assert(!depths.empty());
+    Moments m;
+    for (double z : depths) {
+        m.mean += z;
+        m.second += z * z;
+    }
+    const double n = static_cast<double>(depths.size());
+    return {m.mean / n, m.second / n};
+}
+
+double exactVisibility(std::span<const double> depths,
+                       double receiver) {
+    assert(!depths.empty());
+    std::size_t visible = 0;
+    for (double z : depths)
+        visible += z >= receiver;
+    return double(visible) / double(depths.size());
+}
+
+double vsmVisibility(Moments m, double receiver,
+                     double minVariance = 1e-8) {
+    if (receiver <= m.mean)
+        return 1.0;
+    double variance = std::max(m.second - m.mean * m.mean,
+                               minVariance);
+    double d = receiver - m.mean;
+    return variance / (variance + d * d);
+}
+#+end_src
+
+Este ejemplo requiere C++20 por el uso de std::span. Podemos construir conjuntos de profundidades que simulen un plano, una arista, varias capas de geometría o un conjunto de objetos separados. Después recorremos todo el intervalo de profundidades posibles y observamos cómo evoluciona el error.
+
+Una prueba especialmente informativa consiste en cambiar la separación entre dos grupos de profundidades mientras mantenemos constante el número de muestras de cada grupo. PCF conserva el mismo resultado dentro del intervalo situado entre ambas capas. VSM, en cambio, produce una curva continua que depende de la separación y de la posición del receptor.
+
+* Construir el mapa en una GPU
+
+La primera pasada se parece mucho a la generación de un shadow map convencional. Renderizamos desde la luz y utilizamos un depth attachment para seleccionar las superficies más próximas. La diferencia es que añadimos un color attachment con dos canales de coma flotante, donde el fragment shader escribe la profundidad y su cuadrado.
+
+Para una luz direccional es cómodo utilizar una proyección ortográfica. Podemos calcular la profundidad lineal directamente en el espacio de la luz, utilizando planos cercano y lejano ajustados a los objetos relevantes. Para una luz puntual o un foco debemos ser consistentes con la métrica elegida y utilizar exactamente la misma transformación en la consulta posterior.
+
+El siguiente fragment shader GLSL presupone que el vertex shader proporciona una profundidad lineal normalizada como interpolante, calculada a partir de la posición en el espacio de la luz.
+
+#+begin_src glsl
+#version 450
+layout(location = 0) in float lightDepth;
+layout(location = 0) out vec2 moments;
+
+void main() {
+    float z = clamp(lightDepth, 0.0, 1.0);
+    moments = vec2(z, z * z);
+}
+#+end_src
+
+Limpiar la textura de momentos con el valor (1,1) representa una región vacía hasta el plano lejano. No basta limpiar únicamente el depth attachment: los fragmentos que no reciben geometría conservarían valores antiguos o indefinidos en la textura de momentos.
+
+Lauritzen también describe una corrección que utiliza las derivadas espaciales de la profundidad para incorporar una estimación de la variación dentro de cada píxel. Una aproximación añade al segundo momento un término proporcional a la suma de los cuadrados de dFdx y dFdy. Puede reducir artefactos sobre superficies inclinadas, aunque derivadas muy grandes también pueden aumentar las fugas de luz.
+
+** Filtrado separable
+
+Una convolución con un kernel gaussiano separable puede realizarse en dos pasadas, horizontal y vertical. Si el radio es cuatro, cada pasada utiliza nueve muestras en lugar de las 81 que requeriría una evaluación bidimensional directa.
+
+#+begin_src glsl
+vec2 blurMoments(sampler2D source, vec2 uv, vec2 stepUV) {
+    const float w[5] = float[5](
+        0.227027, 0.1945946, 0.1216216,
+        0.054054, 0.016216
+    );
+    vec2 acc = texture(source, uv).rg * w[0];
+    for (int i = 1; i <= 4; ++i) {
+        vec2 d = float(i) * stepUV;
+        acc += w[i] * (
+            texture(source, uv + d).rg +
+            texture(source, uv - d).rg
+        );
+    }
+    return acc;
+}
+#+end_src
+
+La variable stepUV representa el tamaño de un texel en el eje que se está filtrando. Las dos pasadas necesitan recursos distintos para lectura y escritura; no debemos leer simultáneamente de las posiciones que otros fragmentos están modificando. Una implementación compute puede cargar regiones de la textura en memoria compartida y reutilizar las muestras de los texels vecinos, aunque el tamaño de grupo y el halo necesario deben ajustarse al hardware.
+
+Los pesos del ejemplo suman aproximadamente uno. Normalizarlos con suficiente precisión es importante para conservar el significado estadístico de los datos.
+
+* Consultar la sombra durante la iluminación
+
+En la pasada de iluminación proyectamos el receptor en el espacio de la luz, convertimos las coordenadas proyectadas a coordenadas de textura y recuperamos los dos momentos. Utilizamos un sampler normal, no uno de comparación.
+
+#+begin_src glsl
+float shadowVSM(sampler2D map, vec2 uv, float receiver,
+                float minVariance, float bleedReduction) {
+    vec2 m = texture(map, uv).rg;
+    if (receiver <= m.x)
+        return 1.0;
+    float variance = max(m.y - m.x * m.x, minVariance);
+    float d = receiver - m.x;
+    float p = variance / (variance + d * d);
+    return clamp((p - bleedReduction) /
+                 (1.0 - bleedReduction), 0.0, 1.0);
+}
+#+end_src
+
+El parámetro bleedReduction debe permanecer en el intervalo desde cero hasta un valor estrictamente inferior a uno. El parámetro minVariance debe ser positivo. La función presupone que el receptor está dentro del volumen válido de la luz; el llamador debe definir qué hacer fuera de él.
+
+La última transformación reduce las fugas de luz eliminando valores pequeños y reescalando los restantes. Con un umbral de 0,2, una estimación de 0,36 se convierte en 0,2. Esto mejora determinadas imágenes, pero modifica también las penumbras legítimas. Ya no estamos utilizando directamente una cota matemática, sino una transformación artística de su resultado.
+
+En un motor con iluminación físicamente basada, la visibilidad debe multiplicar la contribución directa de la luz correspondiente. No debemos aplicarla indiscriminadamente a la emisión de materiales, a todas las luces de la escena ni a la iluminación indirecta.
+
+* El coste real: memoria, ancho de banda y precisión
+
+Comparemos dos mapas de 2048 por 2048 texels. Una textura de profundidad de 32 bits ocupa nominalmente 16 MiB. Una textura RG32F ocupa 32 MiB. Si mantenemos una segunda textura de momentos para el filtrado, añadimos otros 32 MiB. Estas cifras no incluyen alineamiento, compresión interna ni mipmaps.
+
+Una cadena completa de mipmaps añade aproximadamente un tercio al almacenamiento de una textura bidimensional cuadrada. Por eso resulta importante decidir si realmente necesitamos esa jerarquía o si basta una textura filtrada a resolución fija.
+
+En PCF, buena parte del coste se paga durante la iluminación, por cada consulta. En VSM con desenfoque previo, pagamos una parte durante la construcción y el filtrado del mapa, independientemente de cuántos receptores lo consulten después. Esto crea un punto de equilibrio dependiente de la resolución de pantalla, del número de luces, de la superficie cubierta por cada luz y del tamaño del filtro.
+
+Una escena con pocos fragmentos receptores podría favorecer PCF, porque no necesita desenfocar toda una textura. Una luz que cubra gran parte de la pantalla y necesite un filtro amplio puede amortizar mucho mejor el preprocesamiento.
+
+** Cancelación numérica
+
+La expresión \(m_2-m_1^2\) resta dos cantidades potencialmente muy próximas. Si la profundidad está cerca de uno y la distribución presenta poca dispersión, ambas pueden redondearse al mismo valor. Incluso es posible obtener una varianza ligeramente negativa debido al redondeo.
+
+El mínimo de varianza del shader evita divisiones problemáticas y limita algunos artefactos, pero también introduce dispersión artificial. Su significado depende de la escala de profundidad elegida. No existe un valor óptimo independiente de la escena.
+
+RG16F ahorra memoria frente a RG32F, pero puede presentar errores significativos al recuperar varianzas pequeñas. Antes de reducir la precisión conviene comparar ambas representaciones con escenas sintéticas y medir el error visual. Tampoco todos los dispositivos garantizan las mismas operaciones de filtrado sobre formatos de coma flotante.
+
+* Ventanas grandes y tablas de áreas acumuladas
+
+En 2007, Lauritzen presentó una extensión basada en summed-area tables. El objetivo era poder calcular el promedio de los momentos en un rectángulo de tamaño arbitrario sin recorrer todos los texels que contiene.
+
+Para una imagen \(M(x,y)\) definimos una tabla acumulada \(S\) de manera que sus coordenadas describan intervalos semiabiertos:
+
+\[
+S(x,y)=\sum_{i<x}\sum_{j<y}M(i,j).
+\]
+
+La suma del rectángulo comprendido entre \((x_0,y_0)\) y \((x_1,y_1)\) se obtiene mediante inclusión y exclusión:
+
+\[
+R=S(x_1,y_1)-S(x_0,y_1)-S(x_1,y_0)+S(x_0,y_0).
+\]
+
+Dividiendo por el área del rectángulo recuperamos los momentos medios y podemos consultar la visibilidad. La operación se aplica independientemente a ambos canales.
+
+La tabla puede construirse realizando sumas prefijas primero sobre las filas y después sobre las columnas. En una GPU paralela esto requiere una estrategia de scan adecuada. No es conveniente asignar ingenuamente un hilo a cada fila para recorrerla entera de forma secuencial si esperamos aprovechar miles de unidades de ejecución.
+
+El tamaño de las sumas también plantea problemas. Una tabla de millones de texels puede contener valores grandes, y restar dos cantidades acumuladas similares para recuperar una región pequeña puede perder precisión. Existen estrategias de escalado y representaciones alternativas, pero la complejidad adicional debe justificarse con mediciones.
+
+Esta extensión permite modificar el tamaño del filtro según la profundidad u otros parámetros. Sin embargo, variar el radio no convierte automáticamente el algoritmo en una simulación exacta de una fuente de luz de área.
+
+* Integración en APIs gráficas
+
+En OpenGL podemos utilizar un framebuffer con una textura RG32F como color attachment y un depth attachment independiente. Tras renderizar desde la luz, realizamos dos pasadas de filtrado sobre otros framebuffer objects y consultamos la textura resultante durante la iluminación.
+
+En Vulkan, cada etapa debe declarar los usos correspondientes de las imágenes. La salida de momentos necesita sincronización entre las escrituras del color attachment y las lecturas del shader que realiza el filtrado. Si este utiliza compute y escribe en una storage image, también debemos garantizar que sus escrituras sean visibles antes de las lecturas de la pasada siguiente.
+
+No basta con cambiar el layout de una imagen si la dependencia de memoria no está correctamente descrita. Un render graph puede automatizar las transiciones y barreras a partir de las relaciones entre productores y consumidores.
+
+Direct3D permite organizar la técnica de forma equivalente mediante render target views, shader resource views y, en versiones modernas, unordered access views para el filtrado compute. En Metal utilizaríamos texturas con usos de lectura, render target o escritura según las pasadas correspondientes.
+
+En WebGPU hay que prestar especial atención a los formatos flotantes filtrables. El filtrado de formatos de 32 bits por componente depende de capacidades opcionales; una alternativa es implementar manualmente la combinación de momentos mediante textureLoad o elegir un formato compatible y comprobar su precisión.
+
+La matemática no cambia entre APIs. Lo que cambia es el contrato de acceso a los recursos, la capacidad de los formatos y el coste de transportar datos entre etapas.
+
+* Cuándo elegir otra técnica
+
+VSM no resuelve el aliasing geométrico ocasionado por una proyección de luz mal ajustada. Si los texels cubren superficies demasiado grandes cerca de la cámara, la imagen seguirá careciendo de información espacial suficiente. Los mapas en cascada distribuyen mejor esa resolución y pueden combinarse tanto con VSM como con PCF.
+
+Exponential Variance Shadow Maps modifica la representación mediante transformaciones exponenciales de la profundidad para reducir determinadas fugas. Su coste incluye mayor sensibilidad al rango numérico y, según la variante, más canales de almacenamiento.
+
+Moment Shadow Mapping utiliza momentos adicionales para construir aproximaciones más informativas de la distribución. El precio es una evaluación más compleja y nuevos problemas de estabilidad numérica. Es una evolución interesante del mismo principio: conservar información que pueda filtrarse linealmente y reconstruir después una consulta no lineal.
+
+El ray tracing permite consultar directamente la oclusión geométrica y muestrear fuentes de luz extensas, pero introduce costes de recorrido de estructuras de aceleración, ruido estadístico y reconstrucción espacial o temporal. No es necesariamente la opción más barata para todas las luces ni para todos los dispositivos.
+
+* Un laboratorio para medir el algoritmo
+
+Una buena escena de pruebas contiene una superficie horizontal, una caja cercana al suelo y otra elevada. Añadiría después dos superficies delgadas separadas en profundidad que se proyecten casi sobre los mismos texels. La primera configuración permite evaluar los bordes; la segunda expone las fugas cuando diferentes oclusores contribuyen al mismo filtro.
+
+Mantendría fija la proyección de la luz y compararía PCF con VSM utilizando tamaños de filtro semejantes. Registraría por separado los tiempos GPU de construcción del mapa, filtrado e iluminación, descartando los primeros frames para evitar efectos de compilación o calentamiento.
+
+Para analizar la calidad guardaría una imagen de diferencia absoluta entre ambas estimaciones de visibilidad, sin iluminación ni tone mapping. PCF con muchas muestras serviría como referencia para el filtro discreto elegido, no como verdad absoluta de una fuente de luz física.
+
+Después movería lentamente la cámara y los oclusores para observar la estabilidad temporal. Una captura estática puede esconder saltos en la proyección, bandas de precisión o cambios abruptos entre niveles de mipmap. Finalmente repetiría las pruebas con varios formatos de textura y radios de filtro.
+
+No se incluyen cifras de rendimiento medidas porque dependerían del dispositivo, del motor y de la configuración concreta. Los tamaños de memoria anteriores son cálculos nominales, no resultados de un benchmark. Los ejemplos de código son ilustrativos y no constituyen una aplicación completa.
+
+* Conclusión
+
+Variance Shadow Maps muestra que mejorar un algoritmo gráfico no siempre significa ejecutar más rápido las mismas operaciones. A veces es necesario cambiar la representación del problema para permitir operaciones que antes resultaban matemáticamente incorrectas.
+
+Al conservar dos momentos de la distribución de profundidades, podemos utilizar los mecanismos de filtrado de la GPU para preparar consultas de visibilidad eficientes. A cambio aceptamos una aproximación que puede sobreestimar la luz y que necesita una gestión cuidadosa de la precisión.
+
+La lección se extiende más allá de las sombras. Antes de diseñar una textura intermedia conviene preguntarse qué información representa, qué operaciones preservan su significado y qué datos se perderán al reducirla. Esa pregunta sigue siendo fundamental en los motores actuales.
+
+* Referencias
+
+- William Donnelly y Andrew Lauritzen (2006). Variance Shadow Maps. Proceedings of the Symposium on Interactive 3D Graphics and Games, pp. 161–165. [[https://sites.google.com/site/williamdonnelly/][Página del coautor y listado de publicaciones]].
+- Andrew Lauritzen (2007). [[https://developer.nvidia.com/gpugems/gpugems3/part-ii-light-and-shadows/chapter-8-summed-area-variance-shadow-maps][Summed-Area Variance Shadow Maps]], GPU Gems 3, capítulo 8.
+- Microsoft. [[https://learn.microsoft.com/en-us/windows/win32/dxtecharts/cascaded-shadow-maps][Cascaded Shadow Maps]]. Documentación técnica sobre resolución, filtrado de sombras y comparación entre PCF y VSM.
+- NVIDIA. [[https://developer.nvidia.com/gpugems/gpugems/part-ii-lighting-and-shadows/chapter-14-perspective-shadow-maps-care-and-feeding][Perspective Shadow Maps: Care and Feeding]], GPU Gems, capítulo 14.
