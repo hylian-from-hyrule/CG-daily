@@ -4,6 +4,7 @@
 
 * 2026
 ** Diciembre
+- <2026-12-10 Thu> [[file:articulos/2026/12/2026-12-10-variance-shadow-maps.org][Variance Shadow Maps: cómo utilizar la estadística para filtrar sombras en tiempo real]] :historia:retro:sombras:gpu:estadistica:
 - <2026-12-09 Wed> [[file:articulos/2026/12/2026-12-09-signed-distance-fields-lumen.org][Signed Distance Fields: de la geometría implícita al ray tracing por software de Lumen]] :moderno:gpu:sdf:lumen:raytracing:
 - <2026-12-03 Thu> [[file:articulos/2026/12/2026-12-03-geometry-clipmaps-terreno.org][Geometry clipmaps: cómo renderizar montañas con una cuadrícula que sigue a la cámara]] :historia:retro:terreno:lod:opengl:
 - <2026-12-02 Wed> [[file:articulos/2026/12/2026-12-02-gpu-driven-indirect-culling.org][GPU-driven rendering sin mesh shaders: culling, compactación y comandos indirectos]] :moderno:gpu:vulkan:compute:culling:
