@@ -1,0 +1,268 @@
+#+TITLE: Foveated rendering: cómo aprovechar las limitaciones de la visión humana para acelerar el renderizado
+#+DATE: <2026-12-11 Fri>
+#+LANGUAGE: es
+#+FILETAGS: :moderno:gpu:vr:percepcion:foveated:
+#+OPTIONS: toc:2
+
+* Una pantalla que no necesita ser perfecta en todas partes
+
+Cuando miramos una pantalla de ordenador tenemos la impresión de percibir toda su superficie con una nitidez relativamente uniforme. Sin embargo, si fijamos la mirada en una palabra e intentamos leer otra situada varios centímetros a su derecha sin mover los ojos, descubrimos rápidamente que esa impresión es engañosa. Podemos detectar movimiento y reconocer estructuras grandes lejos del punto de fijación, pero distinguir caracteres pequeños resulta mucho más difícil.
+
+Esta característica plantea una pregunta interesante para un ingeniero gráfico: ¿por qué dedicar el mismo esfuerzo computacional a todos los píxeles de una imagen si el observador no puede distinguir igualmente bien todos sus detalles? El renderizado foveado intenta aprovechar esa diferencia, especialmente en dispositivos de realidad virtual donde conocemos aproximadamente la dirección de la mirada.
+
+No estamos hablando simplemente de reducir la resolución de una imagen. El objetivo es distribuir un presupuesto de cálculo según la sensibilidad visual, manteniendo suficiente calidad en las regiones importantes y evitando que el usuario detecte la transición entre regiones. La optimización es particularmente atractiva cuando el coste dominante corresponde a la evaluación de materiales, iluminación o consultas de texturas.
+
+En 2016, Patney y colaboradores publicaron un trabajo sobre renderizado foveado para realidad virtual con seguimiento ocular. No inventaron el concepto de la nada: existían investigaciones anteriores sobre percepción y representación multirresolución. Su trabajo resulta especialmente relevante para entender cómo combinar esa idea con las exigencias temporales y espaciales de un visor moderno.
+
+* La geometría de la mirada
+
+La fóvea es una pequeña región de la retina asociada a una elevada agudeza visual. La capacidad para distinguir detalles disminuye al alejarnos del punto de fijación, aunque diferentes tareas visuales presentan comportamientos distintos. Detectar movimiento no equivale a leer texto, y reconocer una silueta no requiere necesariamente la misma resolución que distinguir líneas finas.
+
+Para construir un modelo computacional necesitamos expresar la distancia respecto al punto de fijación en unidades angulares. No basta medir píxeles. En un visor con campo de visión amplio, dos segmentos de igual longitud sobre el framebuffer pueden representar ángulos distintos, especialmente cuando utilizamos una proyección en perspectiva.
+
+Supongamos que conocemos una dirección unitaria de mirada \(\mathbf g\) y una dirección unitaria \(\mathbf d\) correspondiente a un punto de la imagen. Ambas deben expresarse en el mismo sistema de coordenadas. La excentricidad angular se obtiene mediante:
+
+\[
+e=\arccos(\operatorname{clamp}(\mathbf g\cdot\mathbf d,-1,1)).
+\]
+
+El resultado está en radianes. Para convertirlo a grados multiplicamos por \(180/\pi\). El producto escalar proporciona una forma sencilla de determinar qué parte de la imagen debería recibir un presupuesto mayor.
+
+En la práctica, calcular un arcocoseno por cada texel de un mapa de tasas de sombreado no siempre es necesario. Si solamente queremos determinar si un punto está dentro de un cono de radio angular \(r\), podemos comparar directamente:
+
+\[
+\mathbf g\cdot\mathbf d \geq \cos(r).
+\]
+
+El coseno es monótono decreciente entre cero y pi, por lo que la comparación es equivalente. Los umbrales pueden calcularse una sola vez cuando cambia la configuración.
+
+** Reconstrucción de direcciones
+
+Consideremos una proyección de perspectiva convencional con una cámara que mira hacia el eje Z negativo. Si conocemos los límites del frustum sobre un plano situado a distancia unitaria, podemos reconstruir una dirección interpolando los límites horizontal y vertical. Estos límites no tienen por qué ser simétricos: en realidad virtual cada ojo puede disponer de una proyección distinta.
+
+Para una coordenada de textura \(u,v\) definimos:
+
+\[
+x=l+(r-l)u,\qquad y=b+(t-b)v.
+\]
+
+La dirección buscada es el vector normalizado \((x,y,-1)\). En esta notación suponemos que la coordenada vertical crece de abajo hacia arriba. Si nuestro framebuffer utiliza el origen superior izquierdo debemos invertir el eje correspondiente.
+
+Este procedimiento evita confundir la posición central de una textura con el eje óptico de la cámara. También permite trabajar directamente con los ángulos del campo de visión que proporciona un runtime XR, convirtiéndolos en tangentes cuando resulte apropiado.
+
+Es importante recordar que estamos describiendo rayos antes de la distorsión óptica final. Si construimos el mapa en una imagen que ya ha sido deformada para compensar las lentes, debemos utilizar la transformación correspondiente a esa etapa. Mezclar ambos espacios puede producir una región de calidad alta desplazada respecto a la mirada.
+
+* Del ángulo al presupuesto de muestras
+
+Un modelo de ingeniería sencillo consiste en definir una densidad relativa de muestreo que disminuya con la excentricidad. Por ejemplo:
+
+\[
+q(e)=\min\left(1,\frac{e_0}{e_0+e}\right).
+\]
+
+Aquí \(e_0\) controla la velocidad de descenso. Esta expresión es una heurística ilustrativa, no una ley universal de la visión humana ni un conjunto de parámetros validado clínicamente. Para un producto real sería necesario ajustar el perfil mediante experimentos perceptuales y considerar factores como el contraste, la luminancia y el contenido.
+
+Si \(q\) representa una reducción lineal de resolución, la densidad de muestras por unidad de superficie disminuye aproximadamente como \(q^2\). Reducir la resolución horizontal y vertical a la mitad implica evaluar aproximadamente una cuarta parte de los píxeles, siempre que el método utilizado reduzca realmente el número de evaluaciones.
+
+Podemos explorar el potencial de la técnica mediante un modelo de anillos. Supongamos una región circular de radio \(R\) en un plano angular simplificado. Dentro de un radio \(r_1\) evaluamos todas las muestras; entre \(r_1\) y \(r_2\) utilizamos una cuarta parte; y fuera de \(r_2\), una dieciseisava parte.
+
+La fracción ideal de trabajo es:
+
+\[
+f=\frac{r_1^2+(r_2^2-r_1^2)/4+(R^2-r_2^2)/16}{R^2}.
+\]
+
+Si los radios son 10, 25 y 50 grados respectivamente, obtenemos:
+
+\[
+f=\frac{100+525/4+1875/16}{2500}\approx 0,1394.
+\]
+
+El modelo sugiere que las evaluaciones podrían reducirse considerablemente. Sin embargo, no debemos interpretar este número como una aceleración real de siete veces. La aproximación usa áreas planas, ignora los límites rectangulares del visor, supone tasas perfectamente disponibles y no incluye ningún coste fijo.
+
+En una esfera, el área de un casquete de radio angular \(e\) es proporcional a \(1-\cos(e)\). Además, en un framebuffer perspectivo la densidad de píxeles por ángulo no es uniforme. Por tanto, para obtener una estimación exacta de las invocaciones resulta preferible contar las regiones sobre la imagen que realmente va a renderizarse.
+
+* Qué trabajo puede ahorrarse
+
+Una GPU realiza muchas operaciones antes de ejecutar el fragment shader. Debe transformar vértices, ensamblar primitivas, determinar la cobertura y resolver diversas pruebas de visibilidad. También ejecuta tareas posteriores como la composición, el almacenamiento de resultados y parte del procesamiento de pantalla completa.
+
+El renderizado foveado no reduce automáticamente todos esos costes. Si utilizamos variable rate shading, varias posiciones de una superficie pueden compartir una evaluación del fragment shader, pero la cobertura geométrica y ciertas operaciones de profundidad continúan trabajando sobre una cuadrícula más fina.
+
+Una forma útil de razonar sobre el rendimiento consiste en separar el tiempo del frame en una parte que permanece constante y otra que escala con las evaluaciones:
+
+\[
+T_{\mathrm{nuevo}}=T_{\mathrm{fijo}}+fT_{\mathrm{shading}}+T_{\mathrm{extra}}.
+\]
+
+Imaginemos un frame de 12 milisegundos, de los que ocho corresponden a sombreado y cuatro a otros trabajos. Si conseguimos reducir el sombreado a la mitad e introducimos medio milisegundo de procesamiento adicional, el tiempo estimado será 8,5 milisegundos. La aceleración es aproximadamente 1,41 veces, no dos.
+
+Estas cifras son hipotéticas. En un dispositivo real debemos tener en cuenta el comportamiento de las cachés, la ocupación de las unidades de ejecución y el equilibrio entre ancho de banda y capacidad aritmética. Ahorrar invocaciones en un shader que ya estaba esperando continuamente datos de otra etapa puede proporcionar una mejora diferente de la prevista por el modelo.
+
+* Construir un mapa de calidad en C++
+
+Podemos comenzar con una implementación de referencia que clasifique las regiones de un framebuffer según la excentricidad angular. El siguiente ejemplo no utiliza ninguna biblioteca matemática externa. Su objetivo es separar la lógica perceptual de la representación concreta que requiere cada API.
+
+#+begin_src cpp
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+struct Vec3 {
+    float x, y, z;
+};
+
+float dot(Vec3 a, Vec3 b) {
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+
+Vec3 normalized(Vec3 v) {
+    float inv = 1.0f / std::sqrt(dot(v, v));
+    return {v.x*inv, v.y*inv, v.z*inv};
+}
+
+struct Frustum {
+    float left, right, bottom, top;
+};
+
+enum class Quality : uint8_t {
+    Fine, Medium, Coarse
+};
+
+Vec3 pixelRay(float u, float v, Frustum f) {
+    return normalized({
+        std::lerp(f.left, f.right, u),
+        std::lerp(f.top, f.bottom, v),
+        -1.0f
+    });
+}
+
+Quality classify(Vec3 ray, Vec3 gaze,
+                 float cosInner, float cosOuter) {
+    float c = dot(ray, gaze);
+    if (c >= cosInner) return Quality::Fine;
+    if (c >= cosOuter) return Quality::Medium;
+    return Quality::Coarse;
+}
+#+end_src
+
+La clasificación anterior opera sobre una dirección individual. Si el dispositivo admite un mapa de sombreado por regiones de varios píxeles, necesitamos construir una entrada por región. El método más sencillo evalúa la dirección correspondiente al centro, pero puede degradar demasiado los bloques situados cerca de la frontera entre zonas.
+
+Una opción conservadora consiste en calcular un límite angular para toda la región y aumentar su calidad cuando pueda intersectar la zona interior. Muestrear esquinas y centro proporciona una aproximación útil para experimentar, aunque no constituye una garantía matemática de cobertura de todos los rayos interiores. Un margen adicional ayuda a compensar la discretización.
+
+#+begin_src cpp
+std::vector<Quality> buildMap(
+    int width, int height, int tile,
+    Frustum f, Vec3 gaze,
+    float innerRadians, float outerRadians)
+{
+    int nx = (width + tile - 1) / tile;
+    int ny = (height + tile - 1) / tile;
+    std::vector<Quality> result(nx * ny);
+    gaze = normalized(gaze);
+    float ci = std::cos(innerRadians);
+    float co = std::cos(outerRadians);
+
+    for (int y = 0; y < ny; ++y) {
+        for (int x = 0; x < nx; ++x) {
+            float px = 0.5f * (x*tile +
+                std::min((x+1)*tile, width));
+            float py = 0.5f * (y*tile +
+                std::min((y+1)*tile, height));
+            Vec3 d = pixelRay(px/width, py/height, f);
+            result[y*nx+x] = classify(d, gaze, ci, co);
+        }
+    }
+    return result;
+}
+#+end_src
+
+El ejemplo presupone dimensiones positivas, una dirección de mirada no nula y ángulos ordenados. En un motor de producción conviene validar estas condiciones y disponer de un comportamiento seguro cuando el seguimiento ocular deja de proporcionar datos fiables.
+
+Los valores de la enumeración no corresponden directamente a ninguna codificación de hardware. Un backend debe traducirlos a las tasas admitidas por el dispositivo. Esta separación facilita probar el algoritmo en CPU y utilizar posteriormente un compute shader para construir la misma estructura sin transferir toda la imagen desde el procesador.
+
+* Tres maneras de materializar la foveación
+
+** Render targets de diferente resolución
+
+Podemos renderizar la escena completa a baja resolución y volver a renderizar una región alrededor de la mirada a resolución alta. Después combinamos ambas imágenes mediante un filtro de transición. Esta técnica no exige que el hardware disponga de tasas de sombreado variables.
+
+Su principal inconveniente es la duplicación del trabajo geométrico y de las operaciones que afectan a ambas vistas. Además, la región de alta resolución necesita una proyección recortada correctamente: no basta dibujar la misma imagen con un viewport pequeño porque cambiaríamos el campo visual que representa.
+
+Para obtener bordes naturales debemos mantener una zona de solapamiento, utilizar profundidades compatibles y evitar discrepancias importantes en el filtrado de texturas. Si aplicamos un efecto temporal antes de componer las imágenes, cada región puede acumular historia de manera diferente y producir una costura visible.
+
+** Tasas de sombreado variables
+
+El enfoque VRS permite mantener un render target a resolución completa mientras modificamos la frecuencia de evaluación del fragment shader. Es atractivo cuando queremos integrar foveación en un pipeline existente sin introducir varias proyecciones para cada ojo.
+
+Una región que utiliza una tasa de dos por dos puede compartir resultados de sombreado entre varias posiciones, sujeto a las reglas de la API y del hardware. Esta técnica no equivale a cambiar la resolución del render target: las siluetas geométricas pueden conservar información de cobertura que desaparecería si simplemente renderizásemos una imagen más pequeña.
+
+Existen restricciones relacionadas con el multisampling, los tamaños de las primitivas, los shaders y las tasas disponibles. No debemos suponer que cualquier combinación de tamaño horizontal y vertical es válida en todos los dispositivos.
+
+** Densidad variable de rasterización
+
+Otra familia de técnicas modifica la distribución espacial de muestras del render target. En lugar de compartir únicamente evaluaciones del shader, puede reducir el número de posiciones de rasterización en determinadas regiones. La imagen resultante necesita una interpretación espacial coherente al utilizarse en pasadas posteriores o durante la composición.
+
+Este enfoque puede ahorrar costes adicionales, pero exige comprender cuidadosamente el espacio de coordenadas de los recursos. Los efectos de pantalla que suponían una relación uniforme entre texels y posiciones de la imagen pueden necesitar adaptaciones.
+
+Las tres alternativas persiguen un objetivo similar, pero tienen perfiles de coste diferentes. La elección depende tanto de las capacidades del dispositivo como de la estructura del motor y no solamente de la calidad que deseamos obtener.
+
+* El problema temporal: los ojos se mueven
+
+Una imagen puede ser perfectamente aceptable si el observador mantiene fija la mirada y resultar claramente defectuosa cuando cambia el punto de fijación. La dirección que utilizamos para construir el mapa procede de una medición anterior al instante en que el usuario verá realmente el frame.
+
+Entre ambos instantes intervienen el sensor, el procesamiento de los datos oculares, la aplicación, la cola de trabajo GPU y la presentación. La latencia efectiva es la suma de las partes relevantes de esa cadena, no simplemente el tiempo de ejecución del fragment shader.
+
+Si la mirada se desplaza a velocidad angular \(v\) durante una latencia \(L\), un modelo de primer orden estima un desplazamiento \(vL\). Por ejemplo, con una velocidad hipotética de 200 grados por segundo y una latencia de 20 milisegundos, el desplazamiento alcanzaría cuatro grados.
+
+Podemos reservar un margen alrededor de la zona de máxima calidad para cubrir parte de esa incertidumbre. También podemos predecir la dirección futura, pero una predicción incorrecta puede empeorar la imagen. Ampliar demasiado la región de máxima calidad reduce el beneficio de la técnica, de modo que existe un compromiso entre estabilidad y ahorro.
+
+La pérdida de datos del sensor merece un tratamiento explícito. Una estrategia razonable consiste en aumentar temporalmente la calidad o pasar a un perfil fijo conservador, en lugar de mantener indefinidamente una dirección antigua. En aplicaciones interactivas debemos priorizar que el usuario pueda leer y manipular elementos importantes incluso cuando el seguimiento ocular no esté disponible.
+
+* Reconstrucción y aliasing
+
+La visión periférica no es simplemente una imagen desenfocada. Un patrón de alta frecuencia representado con pocas muestras puede producir frecuencias falsas, bordes inestables o cambios de contraste. Si la tasa disminuye sin un filtrado apropiado, el usuario puede notar parpadeos aunque no sea capaz de distinguir el patrón original.
+
+Por ello es importante adaptar el nivel de detalle de texturas y materiales a la huella efectiva de muestreo. Las funciones que seleccionan mipmaps mediante derivadas espaciales necesitan especial atención cuando cambiamos la frecuencia de sombreado. El comportamiento exacto depende de la técnica y de las reglas del backend.
+
+El suavizado temporal puede ayudar a estabilizar la imagen, pero introduce otra dificultad: una región que acaba de entrar en la fóvea puede conservar historia generada con una calidad inferior. Si acumulamos demasiada información antigua, la nitidez no se recuperará inmediatamente.
+
+Una solución consiste en almacenar información sobre la calidad anterior junto a otros datos de reproyección y reducir la influencia de la historia cuando aumenta la densidad de muestreo. También conviene controlar el contraste de la transición y evitar cambios abruptos entre tasas cuando el mapa oscila alrededor de una frontera.
+
+La investigación de 2016 estudió precisamente la calidad perceptual de estas imágenes y la necesidad de preservar propiedades visuales relevantes. No basta medir el error cuadrático medio respecto a una referencia: una diferencia pequeña según esa métrica puede ser molesta si aparece como parpadeo o si coincide con un cambio de mirada.
+
+* Integración con APIs modernas
+
+En Vulkan, VK_KHR_fragment_shading_rate proporciona mecanismos para especificar tasas de sombreado, incluidas configuraciones que utilizan un attachment. La aplicación debe consultar las capacidades del dispositivo y las dimensiones admitidas para los texels de ese attachment. El mapa lógico construido anteriormente puede transformarse en la representación requerida por el backend.
+
+Direct3D 12 ofrece VRS con distintos niveles de soporte. Un motor que utilice una imagen de tasas debe comprobar las capacidades correspondientes, traducir las clases de calidad y establecer correctamente los estados del recurso entre su generación y el renderizado.
+
+OpenXR proporciona una interfaz para obtener información de mirada cuando el runtime admite la extensión correspondiente y el usuario concede los permisos necesarios. El seguimiento ocular y la API gráfica son responsabilidades diferentes: disponer de uno no garantiza que podamos utilizar cualquier método de foveación.
+
+En Metal existen mecanismos de rasterización con tasas espaciales variables en dispositivos compatibles. Para un backend basado en WebGPU podemos plantear una implementación mediante render targets y composición sin presuponer la existencia de una interfaz portátil para configurar tasas de sombreado de hardware.
+
+La sincronización también importa. Si generamos el mapa mediante compute, las escrituras deben ser visibles antes de que la pasada gráfica lo consuma. Si lo construimos en CPU, debemos evitar sobrescribir un recurso que todavía esté utilizando la GPU en otro frame. Un conjunto de recursos por frame en vuelo constituye un punto de partida sencillo.
+
+* Cómo comprobar que merece la pena
+
+Construiría una escena de prueba con texto pequeño, rejillas de alto contraste, superficies brillantes, vegetación y objetos animados. Cada elemento permite observar una clase diferente de artefacto. Mantendría una versión de referencia sin foveación y mediría por separado el coste de geometría, sombreado, generación del mapa y procesamiento posterior.
+
+Primero utilizaría una dirección fija conocida, dibujando los límites del mapa mediante una visualización de diagnóstico. Después introduciría trayectorias sintéticas de mirada para comprobar si las regiones responden correctamente antes de depender de un sensor real.
+
+Finalmente probaría el sistema en el visor con movimientos naturales y diferentes contenidos. No consideraría suficiente inspeccionar capturas en un monitor: la percepción del usuario depende de dónde está mirando y del instante en que aparece cada imagen. La evaluación debe incluir estabilidad temporal y comodidad, además del tiempo GPU.
+
+Los ejemplos de este artículo son ilustrativos y no se han ejecutado en un visor. Los porcentajes calculados representan modelos teóricos y no resultados de benchmarks.
+
+* Conclusión
+
+El renderizado foveado cambia la manera de definir la calidad de una imagen. En lugar de exigir una distribución uniforme de recursos, permite asignarlos según la información que el usuario puede aprovechar. Su dificultad no reside solamente en implementar un mapa de tasas, sino en coordinar óptica, percepción, latencia, reconstrucción y arquitectura gráfica.
+
+La lección resulta aplicable a otros ámbitos del renderizado: una optimización basada en el consumidor final de la información puede ser más eficaz que otra centrada exclusivamente en acelerar una operación individual.
+
+* Referencias
+
+- Patney y colaboradores (2016). [[https://research.nvidia.com/labs/rtr/publication/patney2016towards/][Towards Foveated Rendering for Gaze-Tracked Virtual Reality]]. ACM Transactions on Graphics, SIGGRAPH Asia.
+- NVIDIA Research (2016). [[https://research.nvidia.com/publication/2016-07_perceptually-based-foveated-virtual-reality][Perceptually-Based Foveated Virtual Reality]].
+- Disney Research (2016). [[https://studios.disneyresearch.com/2016/07/29/user-metric-and-computational-evaluation-of-foveated-rendering-methods/][User, Metric, and Computational Evaluation of Foveated Rendering Methods]].
+- Khronos. [[https://github.khronos.org/Vulkan-Site/tutorial/latest/OpenXR_Vulkan_Spatial_Computing/10_Variable_Rate_Shading/03_gaze_driven_logic.html][Gaze-Driven Logic and Eye-Tracking Telemetry]]. Documentación del proyecto Vulkan.
+- Varjo. [[https://varjo.com/blog/dynamic-foveated-variable-shader-rate-with-openxr-toolkit-and-aero-a-k-a-foveated-rendering][Dynamic Foveated Variable Shader Rate with OpenXR Toolkit and Varjo Aero]].
