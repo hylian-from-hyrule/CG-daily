@@ -4,6 +4,7 @@
 
 * 2026
 ** Diciembre
+- <2026-12-11 Fri> [[file:articulos/2026/12/2026-12-11-foveated-rendering.org][Foveated rendering: cómo aprovechar las limitaciones de la visión humana para acelerar el renderizado]] :moderno:gpu:vr:percepcion:foveated:
 - <2026-12-10 Thu> [[file:articulos/2026/12/2026-12-10-variance-shadow-maps.org][Variance Shadow Maps: cómo utilizar la estadística para filtrar sombras en tiempo real]] :historia:retro:sombras:gpu:estadistica:
 - <2026-12-09 Wed> [[file:articulos/2026/12/2026-12-09-signed-distance-fields-lumen.org][Signed Distance Fields: de la geometría implícita al ray tracing por software de Lumen]] :moderno:gpu:sdf:lumen:raytracing:
 - <2026-12-03 Thu> [[file:articulos/2026/12/2026-12-03-geometry-clipmaps-terreno.org][Geometry clipmaps: cómo renderizar montañas con una cuadrícula que sigue a la cámara]] :historia:retro:terreno:lod:opengl:
