@@ -1,0 +1,269 @@
+#+TITLE: Stencil reflections: cómo los motores 3D de los años 90 y 2000 simulaban espejos en tiempo real
+#+DATE: <2026-12-12 Sat>
+#+LANGUAGE: es
+#+FILETAGS: :historia:retro:opengl:reflejos:stencil:
+#+OPTIONS: toc:2
+
+* Una habitación al otro lado de la pared
+
+Un espejo en un videojuego plantea una pregunta sorprendentemente difícil. Si una cámara está mirando hacia una pared reflectante, los objetos que aparecen sobre ella pueden estar detrás de la cámara original. El framebuffer no contiene necesariamente esos objetos. Tampoco basta invertir horizontalmente la imagen principal: el punto de vista desde el que observamos cada objeto reflejado depende de nuestra posición respecto al espejo.
+
+Durante los años noventa, los desarrolladores ya podían solucionar este problema para superficies planas sin disponer de hardware especializado en ray tracing. Bastaba una transformación geométrica, una segunda representación de la escena y un mecanismo para restringir las escrituras a los píxeles adecuados. Ese mecanismo era el stencil buffer, una memoria auxiliar que permitía controlar la rasterización mediante pequeñas cantidades de información entera por muestra.
+
+Las notas de los cursos avanzados de OpenGL de SIGGRAPH de 1996 y 1999 describen métodos de esta familia. Resulta interesante leerlas porque muestran hasta qué punto era posible construir algoritmos sofisticados mediante combinaciones de estados de una tubería de funciones fijas. El programador no tenía un fragment shader general, pero podía transformar geometría, activar planos de recorte y modificar las operaciones de profundidad y stencil.
+
+El algoritmo sigue siendo interesante hoy. Permite entender por qué una superficie plana admite una solución exacta para la geometría reflejada, por qué un reflejo puede interferir con el Z-buffer y por qué las APIs modernas siguen conservando operaciones que parecían propias de otra época. También constituye un excelente proyecto para experimentar con un pequeño motor gráfico.
+
+* La geometría de una reflexión plana
+
+Consideremos un plano definido mediante una normal unitaria \(\mathbf n\) y un escalar \(d\):
+
+\[
+\mathbf n\cdot\mathbf x+d=0.
+\]
+
+La distancia orientada de un punto \(\mathbf x\) al plano es:
+
+\[
+s=\mathbf n\cdot\mathbf x+d.
+\]
+
+Si desplazamos el punto en dirección contraria a la normal una distancia \(s\), obtenemos su proyección ortogonal sobre el plano. Si continuamos otra distancia igual, llegamos al punto reflejado. Por tanto:
+
+\[
+\mathbf x'=\mathbf x-2s\mathbf n.
+\]
+
+Sustituyendo el valor de la distancia:
+
+\[
+\mathbf x'=(I-2\mathbf n\mathbf n^T)\mathbf x-2d\mathbf n.
+\]
+
+La expresión contiene una parte lineal y una traslación. Podemos representarla mediante una matriz homogénea de cuatro por cuatro y utilizarla en la misma cadena de transformaciones que empleamos para colocar cualquier modelo en el mundo.
+
+\[
+R=
+\begin{pmatrix}
+I-2\mathbf n\mathbf n^T & -2d\mathbf n\\
+0 & 1
+\end{pmatrix}.
+\]
+
+Si el espejo corresponde al plano horizontal \(y=2\), podemos elegir la normal \((0,1,0)\) y el valor \(d=-2\). La transformación deja intactas las coordenadas horizontal y longitudinal, mientras que la altura se convierte en \(4-y\). Un objeto situado a tres metros de altura aparece virtualmente a un metro.
+
+La reflexión es una isometría: conserva las distancias entre puntos. Además, es involutiva, lo cual significa que aplicarla dos veces recupera el punto original. Estas dos propiedades proporcionan pruebas excelentes para una implementación matemática. No necesitamos inspeccionar una imagen para detectar numerosos errores de signos o normalización.
+
+** Una cámara virtual o un mundo virtual
+
+Podemos interpretar la operación de dos maneras. La primera consiste en mantener la cámara original y transformar todos los objetos que queremos reflejar. La segunda consiste en observar el mundo desde una cámara virtual situada al otro lado del plano, utilizando una transformación de vista que incorpora la reflexión.
+
+Si \(V\) es nuestra matriz de vista, \(P\) la proyección y \(M\) la transformación de un modelo, podemos escribir, utilizando vectores columna:
+
+\[
+\mathbf x_c=PVRM\mathbf x_o.
+\]
+
+La matriz \(R\) actúa sobre coordenadas de mundo, no sobre las coordenadas locales del objeto. Cambiar su posición dentro del producto no es una optimización algebraica válida en general.
+
+En una implementación que utiliza materiales modernos prefiero mantener las posiciones y normales de los objetos en el espacio de mundo original y utilizar una vista reflejada \(VR\). De esta forma, las luces pueden conservar sus posiciones originales. La posición de cámara que recibe el shader debe corresponder al observador reflejado cuando calcula direcciones de vista. Mezclar posiciones virtuales con luces no transformadas provocaría resultados de iluminación incoherentes.
+
+En ambos enfoques debemos tener en cuenta que una reflexión invierte la orientación del espacio. Su parte lineal tiene un autovalor negativo en la dirección normal y dos autovalores positivos sobre el plano. En consecuencia, su determinante es menos uno. Un triángulo que parecía orientado en sentido antihorario puede pasar a orientarse en sentido horario. Si mantenemos sin cambios el estado de backface culling, desaparecerán caras que deberían verse.
+
+* Una implementación matemática en C++
+
+El siguiente código utiliza matrices almacenadas por filas y presupone vectores columna. No depende de una biblioteca de álgebra lineal. La normalización del plano se realiza junto con la construcción de la matriz, ya que normalizar únicamente la normal modificaría la posición del plano.
+
+#+begin_src cpp
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+using Mat4 = std::array<std::array<float, 4>, 4>;
+
+Mat4 reflection(float a, float b, float c, float d) {
+    float len = std::sqrt(a*a + b*b + c*c);
+    if (!(len > 0.0f))
+        throw std::invalid_argument("Invalid plane");
+
+    a /= len; b /= len; c /= len; d /= len;
+    float n[3] = {a, b, c};
+
+    Mat4 m{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j)
+            m[i][j] = (i == j ? 1.f : 0.f)
+                      - 2.f*n[i]*n[j];
+        m[i][3] = -2.f*d*n[i];
+    }
+    m[3][3] = 1.f;
+    return m;
+}
+#+end_src
+
+Para integrar esta función en OpenGL clásico debemos convertir el almacenamiento de la matriz al formato esperado por la llamada que la consume. No debemos confundir esa conversión de almacenamiento con la elección matemática entre vectores columna y vectores fila. Ambas decisiones son independientes.
+
+Una prueba inicial puede utilizar un plano que no pase por el origen. Las reflexiones respecto a los planos coordenados suelen ocultar errores relacionados con la traslación. También resulta útil comprobar una normal diagonal, porque obliga a verificar los términos que quedan fuera de la diagonal principal.
+
+Si utilizamos coordenadas de mundo muy grandes, la evaluación de la distancia orientada puede perder precisión cerca del plano debido a la resta de números similares. Un motor que utilice un origen relativo a la cámara debería expresar el plano y la posición en ese mismo sistema de referencia.
+
+* El stencil buffer como máscara de escritura
+
+Ya sabemos dibujar una escena reflejada, pero todavía no tenemos un espejo. Si aplicásemos la matriz a todos los objetos y los renderizásemos directamente, podrían aparecer en cualquier parte de la pantalla.
+
+Necesitamos limitar las escrituras a la región cubierta por el polígono reflectante. El stencil buffer permite hacer precisamente eso. Habitualmente dispone de ocho bits por muestra, aunque el formato concreto depende del dispositivo y del framebuffer utilizado.
+
+Para cada fragmento, la tubería puede comparar un valor de referencia con el contenido de stencil después de aplicar una máscara de bits. También puede ejecutar operaciones diferentes según falle la prueba de stencil, falle la prueba de profundidad o ambas tengan éxito. Entre las operaciones típicas encontramos conservar el valor, sustituirlo, incrementarlo o decrementarlo.
+
+En nuestro caso reservaremos el valor uno para identificar la región visible del espejo. Durante una pasada dibujaremos el polígono del espejo sin modificar el color. Los fragmentos que superen la prueba de profundidad escribirán uno en stencil. Después configuraremos la prueba para que solamente acepte ese valor y renderizaremos la escena reflejada.
+
+La máscara se obtiene rasterizando la geometría real del espejo, no aproximando sus límites mediante un rectángulo. Esto permite utilizar contornos arbitrarios siempre que la superficie siga siendo plana. También permite respetar objetos que estén situados entre el observador y el espejo.
+
+El aspecto delicado es que las pruebas de profundidad de la escena principal y de la escena virtual no pueden compartir ingenuamente los mismos valores. El espejo está delante de los objetos reflejados desde la perspectiva de la cámara principal. Si escribimos primero su profundidad y después dibujamos los objetos virtuales con la comparación habitual, es probable que todos queden ocultos por el propio espejo.
+
+* Organizar las pasadas sin destruir la profundidad
+
+Vamos a diseñar una secuencia válida para una escena opaca con un único espejo plano. Utilizaremos profundidad convencional, con valores menores correspondientes a superficies más próximas. Supondremos que el espejo no se incluye en el primer dibujo de la escena.
+
+Primero limpiamos los recursos de color, profundidad y stencil. Dibujamos toda la geometría opaca principal excepto el espejo. El buffer de profundidad contiene ahora la distancia de las superficies reales visibles.
+
+Después rasterizamos el espejo con escrituras de color y profundidad desactivadas. Conservamos activa la prueba de profundidad para que los objetos que lo ocultan impidan modificar stencil. Al terminar, el valor uno representa únicamente la región en la que podemos ver el espejo.
+
+La tercera pasada prepara la profundidad de esa región. Dibujamos una primitiva que cubra la pantalla, restringida por stencil, escribiendo el valor lejano en el buffer de profundidad. En esta misma pasada podemos establecer un color de fondo para impedir que permanezcan colores de la escena principal donde no haya geometría virtual.
+
+Ahora podemos dibujar los objetos reflejados con pruebas normales de profundidad y con stencil restringido a uno. La profundidad permite ordenar las superficies virtuales entre sí. Las regiones exteriores al espejo conservan los datos originales.
+
+Finalmente volvemos a dibujar el polígono del espejo, esta vez restaurando su profundidad geométrica real en los píxeles marcados. Podemos combinar su material con el reflejo mediante blending en esa misma pasada. La restauración es importante si todavía quedan objetos transparentes o efectos que consultan la profundidad de la escena principal.
+
+La profundidad resultante describe la superficie física del espejo, no la distancia aparente de los objetos virtuales. Esta distinción es necesaria para que, por ejemplo, una partícula situada delante del espejo pueda dibujarse correctamente sobre él.
+
+** Estados de OpenGL
+
+El siguiente fragmento expresa el núcleo de la secuencia mediante llamadas tradicionales de OpenGL. Las funciones de dibujo y de cambio de matrices representan operaciones que debe implementar el motor. Se presupone un framebuffer con profundidad y stencil, una máscara inicial de escritura completa y ninguna otra utilización simultánea de stencil.
+
+#+begin_src cpp
+// Ya se ha dibujado la escena opaca sin el espejo.
+glEnable(GL_DEPTH_TEST);
+glEnable(GL_STENCIL_TEST);
+
+glStencilMask(0xff);
+glStencilFunc(GL_ALWAYS, 1, 0xff);
+glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+glDepthMask(GL_FALSE);
+glDepthFunc(GL_LEQUAL);
+drawMirror();
+
+// Preparar exclusivamente los pixeles del espejo.
+glStencilMask(0);
+glStencilFunc(GL_EQUAL, 1, 0xff);
+glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+glDepthMask(GL_TRUE);
+glDepthFunc(GL_ALWAYS);
+drawBackgroundAtFarDepth();
+
+// Dibujar desde la vista reflejada.
+glDepthFunc(GL_LESS);
+glFrontFace(GL_CW); // Se presupone GL_CCW normalmente.
+setReflectedView();
+enableMirrorClip();
+drawOpaqueSceneWithoutMirror();
+disableMirrorClip();
+restoreMainView();
+glFrontFace(GL_CCW);
+
+// Restaurar la profundidad del espejo.
+glDepthFunc(GL_ALWAYS);
+glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+drawMirror();
+
+// Recuperar los estados normales de la escena.
+glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+glDepthFunc(GL_LESS);
+glStencilMask(0xff);
+glDisable(GL_STENCIL_TEST);
+#+end_src
+
+La primitiva drawBackgroundAtFarDepth debe escribir profundidad de ventana uno bajo la convención utilizada. También debe proporcionar un color de fondo adecuado. Su implementación no debe depender de una proyección ordinaria que pueda recortarla de forma inesperada. En un renderer moderno utilizaríamos normalmente un triángulo de pantalla completa.
+
+Es importante no sustituir esta pasada por una limpieza ordinaria del buffer de profundidad. Las operaciones de limpieza no obedecen necesariamente la prueba de stencil como lo hace un dibujo de geometría. Una limpieza global destruiría información que necesitamos conservar fuera del espejo.
+
+El ejemplo asume estados conocidos y omite el tratamiento de blending, múltiples muestras y otros usos simultáneos de stencil. En un motor de producción estos estados deberían gestionarse explícitamente en las descripciones de las pasadas. Restaurar únicamente aquellos que recordamos haber modificado resulta una fuente habitual de errores difíciles de reproducir.
+
+* El plano que separa dos mundos
+
+La máscara de stencil limita la posición en pantalla del reflejo, pero no determina qué objetos deberían formar parte de él. Si existe geometría situada detrás de la pared del espejo, esa geometría podría acabar apareciendo incorrectamente dentro de la imagen virtual.
+
+Supongamos que la cámara original está en el semiespacio positivo del plano. Para un espejo ideal solo queremos reflejar la parte de la escena que está en ese mismo semiespacio. Debemos recortar la geometría usando la condición:
+
+\[
+\mathbf n\cdot\mathbf x+d\geq0.
+\]
+
+No basta descartar objetos según la posición de su centro. Una malla grande puede atravesar el plano. El recorte debe actuar sobre las primitivas, o mediante una técnica equivalente que elimine exactamente la porción no válida.
+
+OpenGL de funciones fijas ofrecía planos de recorte adicionales. Con shaders podemos generar una distancia de recorte firmada a partir de cada posición de mundo. En GLSL, cuando se utiliza la funcionalidad correspondiente, un vertex shader puede escribir un elemento de gl_ClipDistance.
+
+#+begin_src glsl
+vec4 world = model * vec4(position, 1.0);
+gl_Position = projection * reflectedView * world;
+gl_ClipDistance[0] = dot(mirrorPlane, world);
+#+end_src
+
+Este fragmento supone que mirrorPlane contiene los cuatro coeficientes del plano orientado hacia el lado válido. El plano debe expresarse en las mismas coordenadas de mundo que world. Si la cámara cambia de lado, debemos decidir si el espejo es de doble cara y ajustar la orientación del recorte cuando corresponda.
+
+El clipping geométrico presenta una ventaja frente a descartar fragmentos al final del shader: puede eliminar porciones de primitivas antes de realizar trabajo de sombreado. No obstante, la diferencia efectiva de rendimiento depende de la arquitectura y de la cantidad de geometría afectada.
+
+Eric Lengyel estudió en 2005 una alternativa consistente en modificar la proyección para que su plano cercano coincida con el plano de recorte oblicuo. Esto resulta útil cuando la frontera del espejo no es paralela al plano cercano ordinario. La modificación también afecta a otras propiedades del frustum y a la distribución de profundidad, por lo que no debe trasladarse mecánicamente entre APIs con convenciones de coordenadas diferentes.
+
+* Un espejo no es una superficie blanca
+
+Hasta ahora hemos tratado la superficie como un reflector perfecto. En un material real, la contribución reflejada depende de sus propiedades ópticas y de la dirección desde la que lo observamos. Una aproximación habitual para la reflectancia de Fresnel es la expresión de Schlick:
+
+\[
+F=F_0+(1-F_0)(1-\cos\theta)^5.
+\]
+
+Aquí \(F_0\) representa la reflectancia a incidencia normal y \(\theta\) el ángulo respecto a la normal. Para superficies metálicas, el valor puede depender del canal de color. En una superficie dieléctrica lisa la contribución reflejada suele aumentar cuando observamos el material bajo ángulos rasantes.
+
+Si utilizamos directamente stencil, podemos mezclar el color del material con el reflejo mediante operaciones de blending adecuadas. Es una solución económica para superficies lisas, pero resulta menos flexible cuando deseamos aplicar filtros al reflejo, distorsionarlo con normales de agua o aproximar el efecto de una superficie rugosa.
+
+Una alternativa consiste en dibujar la escena reflejada en una textura independiente. Después podemos proyectar esa textura sobre el espejo y utilizar un shader de material para elegir cómo combinarla. La textura permite aplicar desenfoque, reducir resolución y reutilizar el resultado durante varias pasadas.
+
+Sin embargo, desenfocar una reflexión plana no reproduce exactamente el comportamiento de todas las superficies rugosas. La respuesta depende también de la distancia de los objetos reflejados y de la distribución de normales microscópicas. Para efectos sencillos una aproximación visual puede ser suficiente, siempre que entendamos sus limitaciones.
+
+* Rendimiento y memoria
+
+La principal desventaja del método es que puede exigir dibujar una parte importante de la escena una segunda vez. El stencil limita los fragmentos que llegan a escribirse, pero no evita por sí mismo el procesamiento de todos los vértices enviados. Tampoco garantiza que todos los fragmentos exteriores se rechacen antes de ejecutar el shader en cualquier configuración.
+
+Un espejo pequeño puede beneficiarse de un rectángulo de scissor que delimite su proyección en pantalla. Además, el motor puede construir un volumen de visibilidad específico a partir de la cámara virtual y de los límites del espejo para excluir objetos innecesarios. Estas optimizaciones atacan costes diferentes y pueden combinarse.
+
+Con un framebuffer de 1920 por 1080, un formato combinado de profundidad y stencil de 32 bits ocupa nominalmente unos 7,9 MiB sin multisampling. La implementación directa puede aprovechar ese recurso existente. Una reflexión almacenada en una textura independiente RGBA16F de resolución completa requiere alrededor de 15,8 MiB adicionales solo para el color, más los recursos de profundidad que correspondan.
+
+Reducir a la mitad ambas dimensiones divide por cuatro la superficie de almacenamiento y rasterización potencial de esa textura. La calidad también disminuye, especialmente en espejos grandes y lisos. El rendimiento real requiere medir los tiempos de las pasadas en el hardware de destino, en vez de deducirlo exclusivamente del número de píxeles.
+
+* Varios espejos y APIs actuales
+
+Dos espejos enfrentados introducen una sucesión de vistas virtuales. Cada rebote añade otra transformación de reflexión y restringe la región desde la que puede observarse el resultado. Una implementación recursiva necesita preservar las máscaras de niveles anteriores, restaurar la profundidad al regresar y establecer un límite explícito de recursión.
+
+En Vulkan y Direct3D 12 expresaríamos las pruebas de profundidad, stencil y orientación de caras mediante los estados correspondientes de los pipelines. En Metal utilizaríamos configuraciones depth-stencil equivalentes. En WebGPU podemos utilizar un formato depth-stencil compatible y referencias de stencil durante las pasadas, sin necesitar ray tracing.
+
+Los reflejos en espacio de pantalla constituyen otra alternativa, pero solamente disponen de la información presente en la imagen y sus recursos auxiliares. Una cámara reflejada puede representar objetos ausentes de la imagen principal. Por su parte, las consultas de rayos permiten reflejar geometría sobre superficies no planas sin construir una cámara por reflector, aunque introducen otros costes.
+
+Para experimentar, recomiendo comenzar con una habitación, una pared reflectante y una caja que se desplace delante del espejo. Añadiría después un objeto que atraviese el plano, otro que oculte parcialmente la superficie y finalmente una segunda pared reflectante. Visualizar stencil y profundidad por separado permite aislar los errores antes de introducir materiales complejos. Los fragmentos de código anteriores son ilustrativos y no se han compilado como aplicación completa.
+
+* Conclusión
+
+Las reflexiones mediante stencil demuestran que un efecto visual aparentemente complejo puede construirse mediante operaciones geométricas y estados de rasterización relativamente sencillos. Su principio fundamental es aprovechar la simetría de un plano para convertir una consulta de reflexión en una segunda vista convencional. La máscara y el tratamiento de profundidad convierten esa vista en una parte coherente de la imagen principal.
+
+Comprender esta técnica histórica ayuda también a diseñar portales, cámaras virtuales y sistemas modernos de composición, donde la gestión de la visibilidad y de los recursos compartidos sigue siendo una responsabilidad fundamental del motor.
+
+* Referencias
+
+- SIGGRAPH 1996, Advanced OpenGL. [[https://www.opengl.org/archives/resources/code/samples/advanced/advanced96/node28.html][Reflections and Refractions using the Stencil Buffer]].
+- SIGGRAPH 1999, Advanced OpenGL. [[https://www.opengl.org/archives/resources/code/samples/sig99/advanced99/notes/node160.html][Planar Reflections Using the Stencil Buffer]].
+- Mark Kilgard. [[https://www.opengl.org/archives/resources/code/samples/mjktips/Reflect.html][Rendering Fast Reflections with OpenGL]].
+- Eric Lengyel (2005). Oblique Depth Projection and View Frustum Clipping. [[https://www.terathon.com/lengyel/][Publicaciones del autor]].
+- Microsoft. [[https://learn.microsoft.com/en-us/windows/win32/direct3d9/stencil-buffer-techniques][Stencil Buffer Techniques]], documentación de Direct3D 9.
+- Microsoft. [[https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-depth-stencil][Configuring Depth-Stencil Functionality]].
