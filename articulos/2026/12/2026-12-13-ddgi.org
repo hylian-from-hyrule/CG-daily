@@ -1,0 +1,275 @@
+#+TITLE: DDGI: iluminación indirecta dinámica mediante sondas de irradiancia y ray tracing
+#+DATE: <2026-12-13 Sun>
+#+LANGUAGE: es
+#+FILETAGS: :moderno:gpu:raytracing:iluminacion:ddgi:
+#+OPTIONS: toc:2
+
+* La luz que llega después del primer rebote
+
+Imagina una habitación blanca con una alfombra roja iluminada por el sol. Aunque ninguna fuente de luz roja aparezca en la escena, una parte de las paredes adquirirá un tono rojizo. La alfombra absorbe determinadas longitudes de onda y refleja otras; las paredes reciben parte de esa energía y la vuelven a dispersar. Este fenómeno, conocido como transferencia de color, es una manifestación cotidiana de la iluminación global.
+
+Durante muchos años los videojuegos resolvieron una parte importante del problema mediante iluminación precalculada. Los mapas de luz almacenaban irradiancia sobre las superficies estáticas y las sondas permitían aproximar la iluminación recibida por personajes y objetos móviles. El resultado podía ser excelente, pero cambiar la posición de una lámpara o abrir una puerta no actualizaba necesariamente la distribución de luz indirecta.
+
+Dynamic Diffuse Global Illumination, abreviado DDGI, recupera la idea de las sondas y añade un mecanismo para actualizarlas mediante ray tracing. En 2019, Majercik y colaboradores publicaron un método que combina campos de irradiancia con información estadística sobre la distancia a la geometría. En 2021 apareció un trabajo posterior centrado en adaptar esta familia de técnicas a condiciones de producción.
+
+La aportación fundamental no consiste simplemente en lanzar rayos desde una cuadrícula tridimensional. Consiste en construir una representación espacial reutilizable de la iluminación que tenga en cuenta, aproximadamente, la visibilidad entre una superficie y sus sondas cercanas. Una cuadrícula sin esa información puede producir un error muy evidente: una habitación iluminada contamina otra situada al otro lado de una pared.
+
+* Qué cantidad queremos almacenar
+
+La ecuación de renderizado describe la radiancia saliente de una superficie como la suma de su emisión y de la luz incidente reflejada. Para una posición \(x\), una dirección de salida \(\omega_o\) y una normal unitaria \(n\), podemos escribir:
+
+\[
+L_o(x,\omega_o)=L_e(x,\omega_o)+
+\int_{\Omega^+} f_r(x,\omega_i,\omega_o)
+L_i(x,\omega_i)(n\cdot\omega_i)\,d\omega_i.
+\]
+
+La integral se realiza sobre el hemisferio situado por encima de la superficie. La función \(f_r\) describe cómo el material redistribuye la radiancia incidente. Para un material lambertiano ideal con albedo difuso RGB \(\rho\), esta función vale \(\rho/\pi\) y no depende de la dirección de salida.
+
+Por tanto, podemos separar el material de la distribución de luz:
+
+\[
+E(x,n)=\int_{S^2} L_i(x,\omega)
+\max(0,n\cdot\omega)\,d\omega,
+\qquad L_d(x)=\frac{\rho}{\pi}E(x,n).
+\]
+
+La magnitud \(E\) es la irradiancia. Aunque hemos ampliado la integración a la esfera completa, las direcciones situadas detrás de la superficie tienen peso cero. Esta formulación permite observar que la irradiancia es una función tanto de la posición como de la orientación de la superficie.
+
+No debemos confundir la irradiancia con la radiancia. La radiancia describe energía transportada en una dirección concreta; la irradiancia integra contribuciones direccionales ponderadas por la proyección de la superficie. Una sonda de irradiancia no equivale, por tanto, a una cámara que guarda simplemente los colores visibles desde su posición.
+
+Esta distinción explica por qué DDGI se adapta bien a la iluminación difusa y por qué no constituye por sí solo un método adecuado para calcular la imagen nítida reflejada por un espejo. La integración angular elimina buena parte de la información de alta frecuencia necesaria para reproducir reflexiones especulares precisas.
+
+* Aproximar una integral mediante rayos
+
+Supongamos que podemos consultar la radiancia incidente desde cualquier dirección de una sonda situada en \(p\). Podemos utilizar integración Monte Carlo para aproximar su irradiancia orientada. Si escogemos \(N\) direcciones con densidad de probabilidad \(q(\omega)\), el estimador es:
+
+\[
+\widehat E(p,n)=\frac{1}{N}\sum_{i=1}^{N}
+\frac{L_i(p,\omega_i)\max(0,n\cdot\omega_i)}
+{q(\omega_i)}.
+\]
+
+Para direcciones distribuidas uniformemente sobre la esfera, \(q=1/(4\pi)\). En ese caso:
+
+\[
+\widehat E(p,n)=\frac{4\pi}{N}
+\sum_{i=1}^{N} L_i(p,\omega_i)\max(0,n\cdot\omega_i).
+\]
+
+Esta expresión proporciona una implementación de referencia útil para comprobar las convenciones radiométricas de un motor. Si toda la esfera tiene radiancia constante \(C\), la irradiancia correcta es \(\pi C\), independientemente de la orientación. Una superficie lambertiana de albedo unitario devolverá entonces radiancia \(C\). Es una prueba excelente para detectar factores de pi duplicados o ausentes.
+
+El siguiente fragmento en C++ muestra una integración simplificada. Las operaciones sobre vectores representan las de una biblioteca matemática convencional. Cada muestra debe contener una dirección unitaria y radiancia lineal, no valores codificados en sRGB.
+
+#+begin_src cpp
+struct RaySample {
+    Vec3 direction;
+    Vec3 radiance;
+    float distance;
+};
+
+Vec3 estimateIrradiance(std::span<const RaySample> rays,
+                        Vec3 normal) {
+    if (rays.empty()) return Vec3{0};
+    Vec3 sum{0};
+    for (const auto& ray : rays) {
+        float w = std::max(0.f, dot(normal, ray.direction));
+        sum += ray.radiance * w;
+    }
+    return sum * (4.f * std::numbers::pi_v<float>
+                  / float(rays.size()));
+}
+#+end_src
+
+Este estimador ilustra la integral ideal. Una implementación de DDGI puede utilizar otras normalizaciones, codificaciones y estrategias de integración para sus texturas. Por ello no debemos intercambiar directamente datos entre implementaciones sin comprobar qué magnitud almacena cada una.
+
+En lugar de generar direcciones completamente independientes en cada actualización, podemos utilizar una distribución aproximadamente uniforme mediante una espiral de Fibonacci y rotarla entre frames. Esto reduce la formación de grupos accidentales de muestras y permite cubrir progresivamente diferentes direcciones sin dedicar un número enorme de rayos a cada actualización.
+
+#+begin_src cpp
+Vec3 fibonacciDirection(unsigned i, unsigned count) {
+    constexpr float goldenAngle = 2.39996323f;
+    float z = 1.f - 2.f * (float(i) + .5f) / float(count);
+    float r = std::sqrt(std::max(0.f, 1.f - z*z));
+    float a = goldenAngle * float(i);
+    return {r * std::cos(a), r * std::sin(a), z};
+}
+#+end_src
+
+La función presupone que count es positivo y que i pertenece al intervalo válido. Una rotación tridimensional uniforme aplicada a todas las direcciones de una actualización conserva su distribución relativa. Repetir exactamente las mismas direcciones en cada frame puede estabilizar ciertos patrones, pero también impedir que desaparezcan errores sistemáticos de muestreo.
+
+* La representación de una sonda
+
+Una sonda necesita representar la irradiancia para diferentes orientaciones. Una posibilidad histórica consiste en utilizar armónicos esféricos. Son especialmente atractivos para funciones suaves y permiten evaluar orientaciones arbitrarias con pocos coeficientes. Sin embargo, para almacenar información direccional de visibilidad puede resultar más conveniente una representación mediante texturas.
+
+DDGI emplea mapas direccionales que pueden organizarse mediante una parametrización octaédrica. Una dirección de la esfera se proyecta sobre un octaedro y después se pliega sobre un cuadrado. De este modo podemos utilizar una textura bidimensional compacta en lugar de seis caras independientes de un cubemap.
+
+La transformación comienza dividiendo el vector unitario por la suma de los valores absolutos de sus tres componentes. La coordenada resultante pertenece a la superficie del octaedro. El hemisferio inferior se pliega sobre las regiones restantes del cuadrado.
+
+#+begin_src cpp
+Vec2 octEncode(Vec3 d) {
+    d /= std::abs(d.x) + std::abs(d.y) + std::abs(d.z);
+    Vec2 p{d.x, d.y};
+    if (d.z < 0.f) {
+        float sx = p.x >= 0.f ? 1.f : -1.f;
+        float sy = p.y >= 0.f ? 1.f : -1.f;
+        p = {(1.f - std::abs(p.y)) * sx,
+             (1.f - std::abs(p.x)) * sy};
+    }
+    return p * .5f + Vec2{.5f};
+}
+#+end_src
+
+El vector de entrada no debe ser nulo. La transformación inversa permite determinar la dirección asociada al centro de cada texel durante la integración de las muestras.
+
+Esta representación tiene una dificultad importante: los bordes del cuadrado corresponden a direcciones que pueden ser vecinas sobre la esfera, aunque aparezcan separadas en memoria. Si utilizamos filtrado bilineal sin gestionar esas discontinuidades, aparecen costuras. Una solución consiste en reservar un borde de texels alrededor del interior de cada mapa y rellenarlo con los valores correspondientes según la topología octaédrica.
+
+El mapa de irradiancia puede ser relativamente pequeño porque la convolución con el coseno suaviza la distribución angular. El mapa de distancias, por el contrario, necesita conservar suficiente información para distinguir direcciones que alcanzan superficies cercanas de otras que atraviesan aberturas. No existe una resolución universal que funcione igual de bien para todos los escenarios.
+
+* La cuadrícula y sus interpolaciones
+
+Distribuimos las sondas sobre un volumen regular de posiciones tridimensionales. Con un origen \(o\) y una separación por eje \(s\), la posición nominal de la sonda de índice entero \(k\) es:
+
+\[
+p_k=o+s\odot k.
+\]
+
+El operador representa multiplicación componente a componente. Para consultar iluminación en una posición \(x\), podemos localizar la celda que la contiene:
+
+\[
+u=(x-o)\oslash s,\qquad
+k=\lfloor u\rfloor,\qquad a=u-k.
+\]
+
+Los ocho vértices de esta celda son nuestras primeras sondas candidatas. La interpolación trilineal asigna a cada una un peso que es el producto de tres factores lineales. Si todas las sondas tienen la misma irradiancia, la interpolación debería recuperar exactamente ese valor.
+
+El problema aparece cuando las sondas no pertenecen a la misma región visible. Pensemos en una pared delgada que atraviesa una celda. Cuatro sondas pueden estar dentro de una sala iluminada y las restantes en un pasillo oscuro. Interpolar únicamente según las distancias euclidianas produce una mezcla que no corresponde a la distribución real de energía.
+
+Aumentar la resolución ayuda a reducir la extensión espacial de algunos errores, pero no elimina el problema fundamental. Incluso una cuadrícula muy densa puede tener sondas a ambos lados de una pared delgada. Necesitamos una representación de la visibilidad.
+
+* Visibilidad basada en momentos de distancia
+
+Cuando lanzamos un rayo desde una sonda, además de la radiancia podemos registrar la distancia hasta la primera intersección. Si agrupamos muestras de direcciones cercanas, podemos almacenar dos momentos estadísticos de esa distancia:
+
+\[
+m_1=E[D],\qquad m_2=E[D^2].
+\]
+
+La varianza es \(\sigma^2=m_2-m_1^2\). Esta representación recuerda a los Variance Shadow Maps que estudiamos hace unos días. En ambos casos queremos utilizar datos filtrables para aproximar una consulta de visibilidad. Aquí cambia el significado geométrico: los rayos parten de sondas distribuidas por el espacio, no de una fuente de luz.
+
+Para consultar la visibilidad de un receptor \(x\) desde una sonda \(p\), calculamos la dirección normalizada desde la sonda hasta el receptor y la distancia \(t=\|x-p\|\). Consultamos los momentos asociados a esa dirección.
+
+Una aproximación basada en la desigualdad unilateral de Chebyshev utiliza:
+
+\[
+v(t)=
+\begin{cases}
+1 & t\leq m_1,\\
+\frac{\sigma^2}{\sigma^2+(t-m_1)^2} & t>m_1.
+\end{cases}
+\]
+
+La expresión limita superiormente la probabilidad de encontrar una distancia de intersección igual o superior a la consultada. No es una prueba geométrica exacta. La distribución real puede contener varias superficies y los momentos no permiten reconstruirlas completamente.
+
+Al combinar las sondas, la visibilidad actúa como un peso que reduce la influencia de aquellas aparentemente separadas del receptor por geometría. Las implementaciones prácticas pueden transformar adicionalmente el peso para hacer la transición más estricta, introducir sesgos espaciales y tratar cuidadosamente valores pequeños de varianza.
+
+Debemos normalizar los pesos después de introducir la visibilidad. De lo contrario, descartar una sonda no solamente modifica la distribución de contribuciones, sino que reduce arbitrariamente la energía total. También debemos considerar qué sucede cuando todas las sondas candidatas reciben pesos prácticamente nulos.
+
+#+begin_src cpp
+float visibility(float mean, float second, float t) {
+    if (t <= mean) return 1.f;
+    float var = std::max(second - mean*mean, 1e-6f);
+    float delta = t - mean;
+    return var / (var + delta*delta);
+}
+#+end_src
+
+El mínimo de varianza es ilustrativo y supone unidades coherentes. Si medimos las distancias en centímetros en vez de metros, la varianza cambia cuadráticamente. Un parámetro numérico razonable en un volumen puede ser completamente inadecuado en otro.
+
+* Consultar la iluminación de una superficie
+
+Para cada sonda candidata necesitamos dos direcciones diferentes. La primera es la normal de la superficie receptora, que determina la orientación de irradiancia que queremos consultar. La segunda apunta desde la sonda hacia la posición receptora y sirve para acceder a la información de visibilidad. Intercambiarlas constituye un error particularmente fácil de cometer cuando ambos mapas utilizan la misma parametrización octaédrica.
+
+Además del peso trilineal y de visibilidad podemos introducir una preferencia por sondas situadas delante de la superficie. Esto ayuda a reducir la influencia de sondas situadas detrás de una pared o dentro de un objeto. Para evitar discontinuidades bruscas conviene utilizar una transición continua y tratar las regiones degeneradas.
+
+El siguiente pseudocódigo resume la estructura de la consulta. No pretende reproducir exactamente las heurísticas de RTXGI; separa sus responsabilidades principales para facilitar el diseño de un primer prototipo.
+
+#+begin_src cpp
+Vec3 queryGI(Vec3 x, Vec3 n, Vec3 albedo) {
+    Vec3 total{0};
+    float sum = 0.f;
+    for (const Probe& p : neighbors(x)) {
+        if (!p.active) continue;
+        Vec3 delta = x - p.position;
+        float t = length(delta);
+        Vec3 direction = t > 1e-5f ? delta/t : n;
+        Vec2 m = sampleDistanceMoments(p, direction);
+        float w = trilinearWeight(p, x);
+        w *= visibility(m.x, m.y, t);
+        w *= orientationWeight(p, x, n);
+        total += w * sampleIrradiance(p, n);
+        sum += w;
+    }
+    if (sum <= 1e-6f) return Vec3{0};
+    return albedo * total / (sum * std::numbers::pi_v<float>);
+}
+#+end_src
+
+En una implementación real el fallback cuando no existen sondas válidas podría consultar otro volumen o una representación ambiental más sencilla. Devolver cero evita una división inválida, pero genera regiones oscuras y no constituye una estrategia de producción satisfactoria.
+
+* Cómo se actualiza la iluminación a lo largo del tiempo
+
+En cada actualización trazamos rayos desde las sondas seleccionadas. Al encontrar una superficie evaluamos su radiancia saliente hacia la sonda. Esa evaluación puede incluir emisión, iluminación directa y una aproximación de la iluminación indirecta almacenada anteriormente.
+
+La información de los nuevos rayos se integra en los mapas de irradiancia y distancia. Un filtro temporal permite acumular muestras durante varios frames:
+
+\[
+E_{\mathrm{nuevo}}=h E_{\mathrm{anterior}}+(1-h)\widehat E.
+\]
+
+El coeficiente \(h\) determina cuánto conservamos del historial. Si vale 0,95, la contribución de un dato antiguo después de veinte actualizaciones será aproximadamente \(0,95^{20}=0,358\). Un valor elevado reduce ruido, pero responde lentamente cuando cambia la iluminación.
+
+Esta persistencia explica uno de los compromisos de DDGI. Si apagamos una lámpara, no queremos que la habitación permanezca iluminada durante varios segundos. Pero reducir demasiado el historial puede revelar patrones de ruido. Una estrategia adaptativa puede detectar cambios importantes y responder de manera diferente a pequeñas fluctuaciones estadísticas.
+
+Al consultar el campo anterior durante el cálculo de los rayos nuevos obtenemos una propagación progresiva de rebotes. Es esencial evitar dependencias de lectura y escritura no controladas. Una opción sencilla utiliza recursos separados para la información anterior y la actual, intercambiándolos cuando termina la actualización. También es importante controlar la conservación de energía y evitar sumar dos veces la iluminación directa.
+
+* Sondas que caen dentro de las paredes
+
+Una cuadrícula regular no conoce la geometría. Algunas posiciones pueden quedar dentro de objetos sólidos o demasiado cerca de una superficie. Sus rayos pueden generar información poco representativa de la iluminación de las regiones donde queremos realizar consultas.
+
+La relocalización de sondas permite ajustar sus posiciones dentro de límites razonables alrededor de la cuadrícula nominal. La información de intersecciones cercanas y de caras posteriores puede ayudar a identificar situaciones problemáticas. También podemos clasificar sondas y evitar gastar trabajo en aquellas que no contribuyen útilmente.
+
+El desplazamiento no debe modificar arbitrariamente la topología de búsqueda. Generalmente conservamos el índice lógico de cada sonda y almacenamos su posición efectiva como un desplazamiento adicional. Así mantenemos una consulta espacial barata, aunque las ponderaciones geométricas deben considerar la posición real cuando sea pertinente.
+
+En escenarios grandes podemos desplazar volúmenes conforme se mueve la cámara o utilizar varios niveles de resolución. Las sondas recién introducidas necesitan inicialización y sus datos históricos no deben confundirse con los de posiciones anteriores.
+
+* Coste y organización de GPU
+
+Una cuadrícula de 24 por 12 por 24 contiene 6912 sondas. Con 128 rayos por sonda, una actualización completa requiere 884736 rayos. Repartir ese trabajo uniformemente entre ocho frames reduce el promedio a 110592 rayos por frame, a cambio de aumentar el intervalo entre actualizaciones individuales.
+
+Estos números son cuentas de trabajo, no tiempos medidos. El coste real depende de la complejidad de la estructura de aceleración, del sombreado de intersecciones, de las consultas de sombras y de la coherencia de los rayos.
+
+Si cada sonda utiliza un mapa de irradiancia interior de seis por seis texels y un mapa de distancia de catorce por catorce, con un borde de un texel por lado, tenemos respectivamente 64 y 256 texels. Con RGBA16F para irradiancia y RG16F para distancias, ambos mapas consumen aproximadamente 1536 bytes por sonda, unos 10,1 MiB para el volumen del ejemplo. Faltan los buffers de rayos, metadatos, recursos temporales y costes de alineamiento.
+
+En Vulkan o Direct3D 12 podemos organizar el algoritmo en actualización de estructuras de aceleración, trazado de rayos, integración compute, mantenimiento de bordes y consulta durante la iluminación. Las dependencias entre pasadas deben garantizar que cada consumidor observe las escrituras pertinentes. Metal permite construir soluciones equivalentes mediante sus capacidades de ray tracing en dispositivos compatibles. La disponibilidad de dichas capacidades no implica que todos los backends puedan compartir literalmente los mismos shaders.
+
+Para plataformas sin ray tracing dinámico, un campo de irradiancia generado previamente puede constituir una alternativa. También podemos estudiar representaciones de geometría simplificadas para actualizar sondas, aunque su precisión y coste serán distintos.
+
+* Qué medir y cuándo utilizar otra técnica
+
+DDGI es especialmente interesante cuando queremos iluminación difusa dinámica sobre muchas superficies y podemos amortizar las consultas mediante una representación compartida. En cambio, los reflejos especulares detallados, los cambios muy rápidos de iluminación y los espacios con geometría fina exigen otras técnicas o mecanismos complementarios.
+
+Una escena de prueba debería incluir dos habitaciones separadas por una pared, una puerta móvil, un objeto de color saturado y una fuente que pueda apagarse instantáneamente. Mediría el tiempo de actualización de las sondas y de consulta por separado. También visualizaría sus posiciones, irradiancia y distancias para distinguir errores de interpolación de errores en el trazado.
+
+Una referencia de path tracing con muchas muestras permite evaluar pérdidas de energía y fugas de luz. Conviene comparar secuencias animadas además de imágenes estáticas, pues el retraso temporal es una parte importante del comportamiento de la técnica. Los ejemplos de este artículo son ilustrativos y no han sido compilados ni medidos en una GPU.
+
+* Conclusión
+
+DDGI ocupa un espacio intermedio entre las técnicas precalculadas y el cálculo de iluminación independiente para cada píxel. Su valor reside en reutilizar información espacial y temporal: los rayos actualizan una caché de irradiancia direccional que muchas superficies pueden consultar posteriormente. La visibilidad basada en momentos reduce un defecto clásico de las sondas, aunque no elimina todas las fugas.
+
+Para un ingeniero gráfico, el aspecto más instructivo es que el ray tracing no sustituye necesariamente las estructuras de datos tradicionales. Puede convertirse en el mecanismo que las mantiene actualizadas.
+
+* Referencias
+
+- Majercik y colaboradores (2019). [[https://jcgt.org/published/0008/02/01/][Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields]], Journal of Computer Graphics Techniques, volumen 8.
+- Majercik y colaboradores (2021). [[https://jcgt.org/published/0010/02/01/][Scaling Probe-Based Real-Time Dynamic Global Illumination for Production]], Journal of Computer Graphics Techniques, volumen 10.
+- NVIDIA. [[https://github.com/NVIDIAGameWorks/RTXGI-DDGI][RTXGI-DDGI]], implementación pública, documentación de integración y código HLSL.
