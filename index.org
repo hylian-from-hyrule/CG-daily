@@ -4,6 +4,7 @@
 
 * 2026
 ** Diciembre
+- <2026-12-15 Tue> [[file:articulos/2026/12/2026-12-15-funciones-arista-pineda-rasterizacion.org][Funciones de arista y el rasterizador de Pineda: del SIGGRAPH de 1988 a los triángulos de una GPU]] :historia:retro:rasterizacion:cpp:matematicas:
 - <2026-12-13 Sun> [[file:articulos/2026/12/2026-12-13-ddgi.org][DDGI: iluminación indirecta dinámica mediante sondas de irradiancia y ray tracing]] :moderno:gpu:raytracing:iluminacion:ddgi:
 - <2026-12-12 Sat> [[file:articulos/2026/12/2026-12-12-stencil-reflections.org][Stencil reflections: cómo los motores 3D de los años 90 y 2000 simulaban espejos en tiempo real]] :historia:retro:opengl:reflejos:stencil:
 - <2026-12-11 Fri> [[file:articulos/2026/12/2026-12-11-foveated-rendering.org][Foveated rendering: cómo aprovechar las limitaciones de la visión humana para acelerar el renderizado]] :moderno:gpu:vr:percepcion:foveated:
