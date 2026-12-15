@@ -1,0 +1,218 @@
+#+TITLE: Funciones de arista y el rasterizador de Pineda: del SIGGRAPH de 1988 a los triángulos de una GPU
+#+DATE: <2026-12-15 Tue>
+#+LANGUAGE: es
+#+FILETAGS: :historia:retro:rasterizacion:cpp:matematicas:
+#+OPTIONS: toc:2
+
+* Una pregunta aparentemente trivial
+
+¿Qué píxeles pertenecen a un triángulo? La pregunta parece de primer curso, pero casi todo lo que sucede después en una tubería gráfica depende de su respuesta: qué fragmentos ejecutan un shader, dónde se prueba la profundidad, cuántas muestras recibe el multisampling y qué píxeles ve un sistema de visibilidad. Un error de un bit en esta etapa produce agujeros entre mallas, píxeles dibujados dos veces con blending o parpadeos de un solo píxel que solo aparecen al mover la cámara.
+
+Durante los años ochenta y noventa convivieron dos grandes familias de soluciones. La primera recorría el triángulo por líneas de barrido, interpolando los bordes con algoritmos de tipo Bresenham o DDA y rellenando después cada tramo horizontal. La segunda, mucho más cercana a cómo trabaja hoy el hardware, evalúa para cada píxel tres desigualdades lineales. Fue descrita con claridad por Juan Pineda, de Apollo Computer, en el artículo "A Parallel Algorithm for Polygon Rasterization", publicado en /Computer Graphics/ 22(4), páginas 17 a 20, en agosto de 1988 (SIGGRAPH '88) [[https://doi.org/10.1145/378456.378457][DOI]].
+
+En este artículo reconstruiremos ese algoritmo desde su matemática, lo implementaremos en C++ con aritmética de punto fijo y regla de relleno /top-left/, veremos cómo se vectoriza y cómo se organiza por teselas, y lo compararemos con las alternativas. El código se ha compilado y probado: sobre un cuadrilátero formado por dos triángulos, cada píxel interior se cubre exactamente una vez.
+
+* Contexto histórico: de la línea de barrido al semiplano
+
+En un rasterizador por barrido, el triángulo se parte en una mitad superior y otra inferior. Cada arista se recorre incrementalmente en /y/, y entre los dos extremos de cada línea se interpolan atributos en /x/. El método es muy eficiente en una CPU escalar, porque el trabajo de interpolación se amortiza sobre largos tramos horizontales. Los motores por software de los años noventa lo empleaban de forma generalizada, y sigue siendo una buena opción para triángulos grandes y hardware sin paralelismo de datos.
+
+Su principal inconveniente es la irregularidad: hay que ordenar vértices, tratar por separado casos como triángulos con una arista horizontal, redondear los extremos de cada tramo y mantener la coherencia de los atributos. Es un algoritmo secuencial cuyo flujo de control depende de la forma del triángulo.
+
+El resumen del artículo de Pineda, tal como lo recoge el archivo histórico de SIGGRAPH, es justo lo contrario: cada arista del polígono se representa mediante una función lineal que es positiva a un lado de la arista y negativa al otro [[https://history.siggraph.org/?p=119557][SIGGRAPH History Archives]]. En el texto original, Pineda contrasta su propuesta con arquitecturas que dedican lógica a cada píxel y exigen memorias a medida, y plantea una alternativa más adecuada para framebuffers construidos con DRAM y VRAM convencionales. Además, propone usar el resultado de las funciones de arista como un "stencil" que permite modificar un píxel solo si es interior al polígono [[https://typeset.io/pdf/a-parallel-algorithm-for-polygon-rasterization-3viezh1tcl.pdf][texto del artículo]].
+
+Esa idea se propagó por la literatura de hardware gráfico. El artículo de RealityEngine de Kurt Akeley (SIGGRAPH 1993) figura entre los trabajos que citan a Pineda [[https://history.siggraph.org/?p=118597][SIGGRAPH History Archives]], y una patente de Seiko Epson concedida en 1995 describe un sistema de rasterización en el que cada arista del triángulo se representa con una función lineal que clasifica cada píxel del plano [[https://uspto.report/patent/grant/5446836][US 5,446,836]]. La técnica no es, por tanto, un truco de aficionados: es el origen del test de cobertura que acabó convirtiéndose en estándar.
+
+* La función de arista
+
+Sea una arista dirigida de A a B. Escribimos \(\Delta x = B_x - A_x\) y \(\Delta y = B_y - A_y\). Definimos la función de arista como el producto vectorial bidimensional entre el vector de la arista y el vector que va de A al punto P:
+
+\[
+E_{AB}(P) = (B_x - A_x)(P_y - A_y) - (B_y - A_y)(P_x - A_x) = \Delta x\,(P_y - A_y) - \Delta y\,(P_x - A_x).
+\]
+
+Es una función afín de \((P_x,P_y)\), de modo que su conjunto de nivel cero es la recta que contiene a la arista, y el signo indica a qué lado de esa recta queda P. Su valor absoluto es proporcional a la distancia de P a la recta, con factor \(\sqrt{\Delta x^2+\Delta y^2}\), la longitud de la arista.
+
+Para un triángulo \(ABC\) usamos tres funciones, \(E_{AB}\), \(E_{BC}\) y \(E_{CA}\). El punto P está dentro cuando las tres tienen el mismo signo que el área con signo del triángulo. Evaluar \(E_{AB}\) en el tercer vértice da precisamente el doble de esa área:
+
+\[
+\text{area2} = E_{AB}(C) = (B_x - A_x)(C_y - A_y) - (B_y - A_y)(C_x - A_x).
+\]
+
+Si usamos coordenadas de pantalla con la /y/ hacia abajo, el signo positivo de area2 corresponde a un recorrido horario en pantalla. Basta intercambiar dos vértices cuando area2 es negativa para dejar siempre un orden canónico, y un valor cero indica un triángulo degenerado que puede descartarse.
+
+** Propiedad incremental
+
+La razón de que este método sea barato es que, al ser lineal, sus variaciones son constantes:
+
+\[
+E(P_x + 1, P_y) = E(P) - \Delta y, \qquad E(P_x, P_y + 1) = E(P) + \Delta x.
+\]
+
+Para cada arista se calcula una vez el valor inicial en una esquina del rectángulo envolvente y se actualiza con sumas. No hay multiplicaciones por píxel. Varias patentes describen exactamente este esquema de incrementos al pasar de un píxel a un vecino [[https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/6650325][US 6,650,325]], y el tutorial de rasterización de Kristoffer Dyrkorn muestra la misma optimización paso a paso [[https://kristoffer-dyrkorn.github.io/triangle-rasterizer/9][Time to go incremental]].
+
+* Coordenadas baricéntricas gratis
+
+Hay una segunda lectura de las funciones de arista que justifica su uso en pipelines modernos. Como \(E_{AB}+E_{BC}+E_{CA}\) es afín y vale area2 en los tres vértices (en A, por ejemplo, \(E_{BC}(A)=\text{area2}\) y las otras dos son cero), la suma es constante e igual a area2. Por tanto, las coordenadas baricéntricas son:
+
+\[
+\lambda_0 = \frac{E_{BC}(P)}{\text{area2}},\quad
+\lambda_1 = \frac{E_{CA}(P)}{\text{area2}},\quad
+\lambda_2 = \frac{E_{AB}(P)}{\text{area2}},\qquad \lambda_0+\lambda_1+\lambda_2 = 1.
+\]
+
+Cualquier atributo afín en pantalla (profundidad \(z/w\), por ejemplo) se interpola como \(a = \lambda_0 a_0 + \lambda_1 a_1 + \lambda_2 a_2\). Para atributos que no son afines en pantalla, como coordenadas de textura o colores, hace falta corrección de perspectiva. Si \(w_i\) es la coordenada homogénea de cada vértice, se interpolan en pantalla las cantidades \(a_i/w_i\) y \(1/w_i\), y se divide:
+
+\[
+a(P) = \frac{\sum_i \lambda_i\, a_i / w_i}{\sum_i \lambda_i / w_i}.
+\]
+
+Un rasterizador de dominio público basado en las ideas de Fabian Giesen hace precisamente esto: convierte las coordenadas de área en coordenadas corregidas multiplicando por \(1/w_i\) y normalizando con \(1/\sum b_i\) [[https://gist.github.com/fp64/3a7aba38dba391944fcca41955a3b285][ejemplo de rasterizador]]. Las GPU actuales hacen una operación equivalente, aunque con su propia aritmética interna.
+
+* Aritmética de punto fijo y la regla top-left
+
+Hay dos problemas prácticos antes de escribir código. El primero es la robustez numérica. Con coma flotante, el resultado de \(E\) en un punto que está casi sobre una arista depende del orden de las operaciones, de modo que dos triángulos vecinos pueden discrepar sobre quién se queda un píxel: aparecen grietas o solapes. La solución habitual es snappear los vértices a una rejilla de subpíxeles de enteros y evaluar las funciones de arista con aritmética entera exacta. Con 8 bits fraccionarios y coordenadas de hasta unos \(2^{15}\) píxeles, las diferencias ocupan unos 24 bits y los productos unos 48, así que se usan acumuladores de 64 bits o se limita el tamaño de la tesela.
+
+El segundo problema es qué hacer cuando el centro de un píxel cae exactamente sobre una arista. Si ambos triángulos adyacentes lo reclaman, se dibuja dos veces; si ninguno lo hace, aparece un agujero. Direct3D resuelve esto con la regla /top-left/: un centro de píxel se considera dentro si está sobre una arista superior (horizontal y por encima de las demás) sin estar sobre una derecha, o sobre una arista izquierda sin estar sobre una inferior [[https://learn.microsoft.com/en-us/windows/desktop/direct3d11/d3d10-graphics-programming-guide-rasterizer-stage-rules][Rasterization Rules, Direct3D 11]]. La documentación de Direct3D 9 añade que es la misma convención que se usa para rectángulos en GDI y OpenGL, y que el centro del píxel es el punto de decisión [[https://learn.microsoft.com/en-ie/Windows/Win32/direct3d9/rasterization-rules][Rasterization Rules, Direct3D 9]]. La propia documentación avisa de que no todo el hardware tiene por qué seguirla al milímetro [[https://learn.microsoft.com/en-in/windows/uwp//graphics-concepts/introduction-to-rasterization-rules][Introduction to rasterization rules]].
+
+La regla se implementa sin ramas en el bucle interno con un sesgo. Con enteros, una arista que no es top-left usa \(E-1\ge 0\) en lugar de \(E\ge 0\): el caso \(E=0\) queda excluido, y el resto de valores no cambia. Con nuestro convenio (y hacia abajo, area2 positiva), una arista \(A\to B\) es /top-left/ cuando
+
+\[
+(\Delta y = 0 \wedge \Delta x > 0) \;\vee\; \Delta y < 0.
+\]
+
+La primera condición es la arista superior (se recorre de izquierda a derecha); la segunda, una arista izquierda (sube en pantalla).
+
+* Una implementación en C++
+
+El siguiente rasterizador usa vértices en punto fijo 24.8, recorre el rectángulo envolvente y actualiza las tres funciones con sumas. Recibe un /callback/ con las coordenadas baricéntricas de cada píxel cubierto. Se ha compilado con g++ -O2 -std=c++17 y probado como se describe más abajo.
+
+#+begin_src cpp
+#include <algorithm>
+#include <cstdint>
+
+struct Vec2i { int32_t x, y; };            // punto fijo con 8 bits fraccionarios
+constexpr int     kSub = 8;
+constexpr int32_t kOne = 1 << kSub;
+
+static int64_t edge(const Vec2i& a, const Vec2i& b, const Vec2i& p) {
+    return int64_t(b.x - a.x) * (p.y - a.y) - int64_t(b.y - a.y) * (p.x - a.x);
+}
+static bool isTopLeft(const Vec2i& a, const Vec2i& b) {
+    int32_t dx = b.x - a.x, dy = b.y - a.y;
+    return (dy == 0 && dx > 0) || dy < 0;
+}
+
+template <class Fn>
+void rasterize(Vec2i v0, Vec2i v1, Vec2i v2, int W, int H, Fn&& shade) {
+    int64_t area2 = edge(v0, v1, v2);
+    if (area2 == 0) return;
+    if (area2 < 0) { std::swap(v1, v2); area2 = -area2; }
+
+    int minX = std::max(0, std::min({v0.x, v1.x, v2.x}) >> kSub);
+    int minY = std::max(0, std::min({v0.y, v1.y, v2.y}) >> kSub);
+    int maxX = std::min(W - 1, (std::max({v0.x, v1.x, v2.x}) + kOne - 1) >> kSub);
+    int maxY = std::min(H - 1, (std::max({v0.y, v1.y, v2.y}) + kOne - 1) >> kSub);
+
+    const Vec2i p0{ minX * kOne + kOne / 2, minY * kOne + kOne / 2 };
+    int64_t row0 = edge(v1, v2, p0), row1 = edge(v2, v0, p0), row2 = edge(v0, v1, p0);
+    const int64_t b0 = isTopLeft(v1, v2) ? 0 : -1;
+    const int64_t b1 = isTopLeft(v2, v0) ? 0 : -1;
+    const int64_t b2 = isTopLeft(v0, v1) ? 0 : -1;
+
+    const int64_t sx0 = -(v2.y - v1.y) * kOne, sy0 = (v2.x - v1.x) * kOne;
+    const int64_t sx1 = -(v0.y - v2.y) * kOne, sy1 = (v0.x - v2.x) * kOne;
+    const int64_t sx2 = -(v1.y - v0.y) * kOne, sy2 = (v1.x - v0.x) * kOne;
+
+    for (int y = minY; y <= maxY; ++y) {
+        int64_t e0 = row0, e1 = row1, e2 = row2;
+        for (int x = minX; x <= maxX; ++x) {
+            if (((e0 + b0) | (e1 + b1) | (e2 + b2)) >= 0)
+                shade(x, y, double(e0) / area2, double(e1) / area2, double(e2) / area2);
+            e0 += sx0; e1 += sx1; e2 += sx2;
+        }
+        row0 += sy0; row1 += sy1; row2 += sy2;
+    }
+}
+#+end_src
+
+Merece la pena detenerse en tres detalles. Primero, el test \((e_0+b_0)\,|\,(e_1+b_1)\,|\,(e_2+b_2) \ge 0\) usa que el OR de tres enteros con signo es negativo si y solo si alguno lo es, de modo que la comprobación de pertenencia es una única comparación. Segundo, \(e_0\) corresponde a la arista opuesta a v0, así que dividida por area2 es directamente el peso baricéntrico de v0. Tercero, los píxeles se evalúan en su centro, \((x+\tfrac12,\,y+\tfrac12)\), tal como exige la convención de Direct3D.
+
+** Comprobación
+
+Para validar la regla de relleno se dibujaron dos triángulos que forman un cuadrado con vértices en \((10.5, 10.5)\) y \((50.5, 50.5)\), con la diagonal como arista compartida. Los 41 × 41 = 1681 píxeles de la región se reparten así: 1600 píxeles cubiertos exactamente una vez, 81 no cubiertos (la fila inferior y la columna derecha, que quedan excluidas por la regla top-left al caer los centros sobre aristas derecha e inferior) y ninguno cubierto dos veces. Además, la suma de las tres coordenadas baricéntricas se desvía de 1 menos de \(2\times10^{-16}\) en un triángulo arbitrario. Sin el sesgo, la diagonal se contaría dos veces.
+
+* Vectorización: ocho píxeles por instrucción
+
+Como las funciones de arista solo requieren sumas, se vectorizan de forma natural. Con AVX2 se evalúan ocho píxeles consecutivos de una fila: se parte de un vector con \(E_0 + k\cdot s_x\) para \(k=0..7\) y se avanza en bloques de ocho sumando \(8 s_x\). El bit de signo de cada carril se extrae con una máscara:
+
+#+begin_src cpp
+#include <immintrin.h>
+
+// e0: valor de la arista en el primer píxel; sx: incremento por píxel en x
+__m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+__m256i e    = _mm256_add_epi32(_mm256_set1_epi32(e0),
+                                _mm256_mullo_epi32(lane, _mm256_set1_epi32(sx)));
+// bit k = 1 si el píxel k está fuera de esa arista (E < 0)
+int outside = _mm256_movemask_ps(_mm256_castsi256_ps(e));
+#+end_src
+
+Con tres aristas se combinan las máscaras mediante un OR, y cada bit cero es un píxel cubierto. Hay una restricción de rango: con 32 bits por carril hay que garantizar que los productos no desborden, algo que se consigue evaluando por teselas de tamaño acotado respecto a una esquina local, de modo que el valor inicial y los incrementos tengan pocos bits. La serie de Fabian Giesen sobre la optimización del rasterizador básico, a la que remiten otros rasterizadores de código abierto, desarrolla este camino con SIMD y la gestión de la precisión [[https://fgiesen.wordpress.com/2013/02/10/optimizing-the-basic-rasterizer/][Optimizing the basic rasterizer]]. Un blog técnico independiente reporta reducciones del orden de 8,5 ms a 1,3 ms para su demo tras ir aplicando versiones SIMD sucesivas, aunque son medidas de un programa concreto y no un resultado general [[https://jdryg.github.io/triangle-rasterization-2][Triangle Rasterization, parte 2]].
+
+* Teselas y rechazo jerárquico
+
+Recorrer todo el rectángulo envolvente es muy sencillo, pero desperdicia trabajo. Un triángulo rectángulo ocupa como máximo la mitad de su rectángulo, y uno largo y delgado en diagonal puede ocupar una fracción minúscula. La solución es evaluar las funciones de arista por bloques de, por ejemplo, 8×8 o 16×16 píxeles y decidir en cada bloque si merece la pena entrar.
+
+Como \(E\) es afín, su máximo y su mínimo sobre un bloque se alcanzan en una de las cuatro esquinas. Para \(E = \Delta x\,(y - A_y) - \Delta y\,(x - A_x)\), el máximo se da en \(x_{max}\) si \(\Delta y < 0\) (y en \(x_{min}\) si no), y en \(y_{max}\) si \(\Delta x > 0\) (y en \(y_{min}\) si no). El mínimo se obtiene tomando las esquinas opuestas. Con eso:
+
+- Si el máximo de alguna arista es negativo, el bloque queda completamente fuera y se descarta (rechazo trivial).
+- Si el mínimo de las tres aristas es no negativo, todo el bloque está dentro y se cubre sin más tests (aceptación trivial).
+- En otro caso, se subdivide o se evalúa por píxel.
+
+Este esquema jerárquico fue discutido por Michael Abrash para la arquitectura Larrabee en "Rasterization on Larrabee" (Dr. Dobb's, 2009), citado por trabajos posteriores sobre rasterización paralela en GPU [[https://history.siggraph.org/?p=197306][SIGGRAPH History Archives]]. Una patente posterior sobre rasterización por subteselas sigue la misma lógica de esquinas críticas [[https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/9501859][US 9,501,859]]. La gran ventaja es la escalabilidad: el coste depende más del perímetro del triángulo que de su área.
+
+* Rendimiento y consideraciones de memoria
+
+El coste del método básico por píxel del rectángulo envolvente es de tres sumas, un OR y una comparación. Es muy poco, pero se paga también por los píxeles que no se dibujan. En una CPU con SIMD, la ventaja respecto al barrido es que el flujo de control es regular y apto para vectorizar, aunque una implementación de barrido bien escrita puede ganar con triángulos grandes, donde la cobertura es alta y el coste por píxel casi desaparece.
+
+Las derivaciones de los atributos se calculan una sola vez por triángulo: los incrementos de \(\lambda_i\) en /x/ e /y/ son \(-\Delta y_i/\text{area2}\) y \(\Delta x_i/\text{area2}\). Con ellos, el interpolador de profundidad, color o texturas es otra suma por píxel. Para la perspectiva se añade una división o una aproximación recíproca por píxel, que suele dominar el coste en un rasterizador por software.
+
+Un factor poco visible es el orden de recorrido. El orden de recorrido también puede diseñarse para minimizar fallos de página de memoria, como describe la patente US 5,914,722 al rasterizar primero la porción de un triángulo contenida en una página de la memoria de vídeo [[https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/5914722][US 5,914,722]]. En una CPU actual, la misma intuición se traduce en procesar por teselas del tamaño de una línea de caché o de la memoria local de un núcleo, y almacenar color y profundidad en bloques contiguos.
+
+* Qué hace una API gráfica moderna
+
+Un programador de Direct3D, Vulkan u OpenGL no escribe este bucle, pero lo hereda. La etapa de rasterización recibe vértices ya transformados y recortados, los ajusta a una rejilla de subpíxeles de precisión fija y decide la cobertura con una regla de relleno determinista. Microsoft describe esta etapa como el paso que convierte los datos vectoriales en datos de trama: los datos se ajustan a posiciones enteras, se descartan o recortan y se interpolan los atributos antes de llegar al pixel shader [[https://learn.microsoft.com/th-th/windows/uwp/graphics-concepts/rasterization-rules][Rasterization rules]]. Con multisampling, la prueba de cobertura se realiza en varias posiciones de muestra dentro del píxel, y el shader se ejecuta una vez por píxel cubierto y su resultado se escribe en cada muestra que pasa las pruebas de profundidad y stencil.
+
+Dos funciones modernas son consecuencia directa de este modelo. La primera es la rasterización conservadora de Direct3D 11.3 y 12, que marca como cubiertos todos los píxeles que el triángulo toca aunque sea en parte, útil para detección de colisiones, oclusión y voxelización. La documentación advierte de que puede producir falsos positivos por detalles de implementación, como el crecimiento de la primitiva o los errores de redondeo en las coordenadas de punto fijo, y que en este modo la aplicación de la regla top-left depende de la implementación [[https://learn.microsoft.com/windows/win32/direct3d11/conservative-rasterization][Conservative Rasterization]]. La segunda es la lectura de cobertura en el pixel shader, que permite saber qué muestras de un píxel ha cubierto el triángulo.
+
+Además, se ha investigado cómo evitar el recorte geométrico que precede a esta etapa. Olano y Greer propusieron rasterizar directamente en coordenadas homogéneas bidimensionales, y la referencia aparece mencionada en rasterizadores de código abierto como alternativa sin recorte [[https://redirect.cs.umbc.edu/~olano/papers/2dh-tri/][Olano y Greer, rasterización homogénea 2D]]. Merece la pena conocerla si se escribe un rasterizador por software y no se quiere reproducir un recortador completo.
+
+* Ventajas, límites y alternativas
+
+*Ventajas.* El algoritmo es regular, paralelo y fácil de razonar. Es exacto con aritmética entera, y por eso permite garantizar ausencia de grietas y solapes con una regla fija de relleno. Sirve para triángulos de cualquier tamaño, admite rechazo jerárquico y produce las coordenadas baricéntricas como subproducto, lo que simplifica la interpolación, el antialiasing por cobertura y los shaders de visibilidad.
+
+*Límites.* La búsqueda sobre el rectángulo envolvente desperdicia trabajo en triángulos delgados si no se emplean teselas. El rango entero acota el tamaño de la pantalla o la precisión de los subpíxeles; con 64 bits desaparece el problema pero se pierde ancho de SIMD. Y para triángulos de menos de un píxel el coste de preparar los tres incrementos y el rectángulo supera al de procesarlos, que es una de las razones por las que los sistemas con geometría extremadamente densa recurren a rasterizadores por software especializados en lugar de la ruta de hardware convencional.
+
+*Alternativas.*
+
+- Barrido con DDA o Bresenham: menos trabajo por píxel en triángulos grandes y mínimo consumo de memoria, pero con control de flujo irregular. Una explicación didáctica de la técnica de DDA anidado está en los apuntes de CS 418 de Illinois [[https://courses.grainger.illinois.edu/CS418/fa2024/text/dda.html][DDA y scanline]].
+- Rasterización homogénea 2D: evita recortar contra el plano cercano a costa de operar con más precisión.
+- Trazado de rayos o ray casting contra triángulos: evalúa la intersección por rayo en vez de por píxel; resuelve visibilidad arbitraria pero con otro perfil de coste.
+- Rasterizadores basados en tesela de la familia de hardware de renderizado por bloques, que combinan la evaluación jerárquica con memoria local de bloque.
+
+Para quien quiera una implementación didáctica más extensa, la lección de Scratchapixel sobre rasterización práctica recorre el algoritmo y comenta la conversión a punto fijo, aunque advierte de que su código es solo para aprender [[https://scratchapixel.com/lessons/3d-basic-rendering/rasterization-practical-implementation/rasterization-practical-implementation.html][Rasterization: a Practical Implementation]].
+
+* Conclusión
+
+El artículo de Pineda tiene cuatro páginas y una idea sencilla: sustituir el recorrido de bordes por una desigualdad lineal por arista. Esa idea resuelve a la vez la cobertura, la interpolación baricéntrica y el paralelismo, y es la base sobre la que se construyen el rechazo jerárquico, las reglas de relleno deterministas y la rasterización conservadora que hoy exponen las APIs gráficas. Quien implemente su propio rasterizador por software descubrirá que casi todo el trabajo difícil está en los márgenes: la precisión de punto fijo, la regla top-left y los triángulos que cruzan el plano cercano. Dominar esos detalles es lo que separa un dibujo de triángulos que parece funcionar de uno que es correcto en todas las mallas.
+
+* Referencias
+
+- J. Pineda, "A Parallel Algorithm for Polygon Rasterization", /Computer Graphics/ 22(4), 1988, 17-20. [[https://doi.org/10.1145/378456.378457][doi:10.1145/378456.378457]] y [[https://history.siggraph.org/?p=119557][ficha en SIGGRAPH History Archives]].
+- K. Akeley, "RealityEngine Graphics", SIGGRAPH 1993. [[https://history.siggraph.org/?p=118597][SIGGRAPH History Archives]].
+- Seiko Epson, "Polygon rasterization", US 5,446,836 (1995). [[https://uspto.report/patent/grant/5446836][uspto.report]].
+- Microsoft, "Rasterization Rules" (Direct3D 11). [[https://learn.microsoft.com/en-us/windows/desktop/direct3d11/d3d10-graphics-programming-guide-rasterizer-stage-rules][learn.microsoft.com]].
+- Microsoft, "Rasterization Rules (Direct3D 9)". [[https://learn.microsoft.com/en-ie/Windows/Win32/direct3d9/rasterization-rules][learn.microsoft.com]].
+- Microsoft, "Direct3D 11.3 Conservative Rasterization". [[https://learn.microsoft.com/windows/win32/direct3d11/conservative-rasterization][learn.microsoft.com]].
+- F. Giesen, "Optimizing the basic rasterizer" (2013). [[https://fgiesen.wordpress.com/2013/02/10/optimizing-the-basic-rasterizer/][fgiesen.wordpress.com]].
+- M. Olano y T. Greer, rasterización homogénea 2D. [[https://redirect.cs.umbc.edu/~olano/papers/2dh-tri/][umbc.edu]].
+- K. Dyrkorn, "Time to go incremental". [[https://kristoffer-dyrkorn.github.io/triangle-rasterizer/9][kristoffer-dyrkorn.github.io]].
